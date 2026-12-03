@@ -430,25 +430,21 @@ local EXCLUDED_PLAYABLE_TYPES = {
   [0] = true, [7] = true, [27] = true, [30] = true, [37] = true,
 }
 
--- The native puzzle feature refuses playables that carry step rewards, because
--- those are tied to a real minigame progression. Exploration must apply the
--- same rule, otherwise it starts a playable it can never finish.
-local function playableConfigRow(unit)
-  local row
-  pcall(function()
-    local cfg = unit.Config
-    if not cfg then return end
-    local pid = tonumber(cfg.id) or tonumber(cfg.Id) or 0
-    if pid <= 0 then return end
-    local tbl = CS.Azur.Gameplay.Table.TDPlayableTable
-    if tbl and tbl.GetData then row = tbl.GetData(pid) end
-  end)
-  return row
+-- Native reads these straight off the unit's own config object
+-- (b.config = get_Config(); get_type()/get_stepRewards() on it). TDPlayable is a
+-- value type, so a table lookup through TDPlayableTable would need the right key
+-- field name and would silently yield nil — which used to make every filter
+-- below pass. Read the config object directly instead.
+local function playableConfig(unit)
+  local cfg
+  pcall(function() cfg = unit.Config end)
+  return cfg
 end
 
-local function playableStepRewards(row)
-  if not row then return false end
-  local sr = row.stepRewards
+local function playableStepRewards(cfg)
+  if not cfg then return false end
+  local sr
+  pcall(function() sr = cfg.stepRewards end)
   if sr == nil then return false end
   if type(sr) == "string" then return sr:find("%S") ~= nil end
   -- A managed collection reaches Lua as userdata or as a proxy table; both
@@ -462,26 +458,41 @@ local function playableStepRewards(row)
   return true
 end
 
+local function playableType(cfg)
+  if not cfg then return nil end
+  local t
+  pcall(function() t = tonumber(cfg.type) end)
+  return t
+end
+
+-- Native compares createReason against EPlayableCreateReason.Worldmap exactly.
+local function worldmapReason()
+  local E = CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules
+            and CS.Lens.Gameplay.Modules.Azur
+            and CS.Lens.Gameplay.Modules.Azur.EPlayableCreateReason
+  local v = E and E.Worldmap
+  return tonumber(v)
+end
+
 -- Same contract as world_puzzle::Eligible: only Worldmap-created, worldmap-bound
 -- playables without step rewards and outside the excluded type set may be
--- driven. Anything else is reported so the caller can skip it instead of
--- entering a challenge that has no headless exit.
+-- driven. Anything else is refused so the caller skips it instead of entering a
+-- challenge that has no headless exit.
 local function playableEligible(unit)
   local ok, verdict = pcall(function()
     if not unit then return false end
-    local wid = tonumber(unit.worldmapId) or 0
-    if wid <= 0 then return false end
-    local reason = unit.createReason
-    if reason ~= nil then
-      local name = tostring(reason)
-      if name:find("Worldmap", 1, true) == nil and tonumber(reason) ~= 1 then return false end
+    if (tonumber(unit.worldmapId) or 0) <= 0 then return false end
+    local expected = worldmapReason()
+    if expected ~= nil then
+      local reason
+      pcall(function() reason = tonumber(unit.createReason) end)
+      if reason ~= expected then return false end
     end
-    local row = playableConfigRow(unit)
-    if row then
-      local ptype = tonumber(row.type)
-      if ptype and EXCLUDED_PLAYABLE_TYPES[ptype] then return false end
-      if playableStepRewards(row) then return false end
-    end
+    local cfg = playableConfig(unit)
+    if not cfg then return false end
+    local ptype = playableType(cfg)
+    if ptype and EXCLUDED_PLAYABLE_TYPES[ptype] then return false end
+    if playableStepRewards(cfg) then return false end
     return true
   end)
   return ok and verdict == true
@@ -801,28 +812,31 @@ end
 -- collected their chests while the standalone puzzle feature (which builds the
 -- list) worked.
 --
--- The list type is cloned from the unit's own statusReward list instead of being
--- spelled out as a generic in Lua, so this works on whichever closed generic
--- instantiation the running client actually uses.
-local function newIntListFrom(template)
-  local built
-  pcall(function()
-    local listType = template:GetType()
-    if not listType then return end
-    built = CS.System.Activator.CreateInstance(listType)
-  end)
-  return built
+-- The list instance is produced from the type of the unit's own statusReward
+-- list, so it uses whichever closed List<Int32> instantiation the running client
+-- actually has, instead of relying on a Lua generic syntax that this binding
+-- layer may not expose.
+local function listInstance(listType)
+  local made
+  pcall(function() made = CS.System.Activator.CreateInstance(listType) end)
+  if made ~= nil and tonumber(made.Count) ~= nil then return made end
+  made = nil
+  pcall(function() made = CS.System.Activator.CreateInstance(listType, 0) end)
+  if made ~= nil and tonumber(made.Count) ~= nil then return made end
+  return nil
 end
 
 local function claimPlayableRewards(helper, unit)
   local claimed = false
   pcall(function()
-    local cfg = unit.Config
-    local rewards = cfg and cfg.statusReward
+    local cfg = playableConfig(unit)
+    if not cfg then return end
+    local rewards
+    pcall(function() rewards = cfg.statusReward end)
     if not rewards then return end
     local count = tonumber(rewards.Count) or 0
     if count <= 0 then return end
-    local indices = newIntListFrom(rewards)
+    local indices = listInstance(rewards:GetType())
     if not indices then return end
     for i = 0, math.min(count, 32) - 1 do indices:Add(i) end
     claimed = helper.ClaimPlayableFinishRewards(unit, indices, -1, nil) == true

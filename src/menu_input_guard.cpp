@@ -60,8 +60,14 @@ struct Depth {
 struct Callback { Callback(){state.callbacks.fetch_add(1, std::memory_order_acq_rel);} ~Callback(){state.callbacks.fetch_sub(1, std::memory_order_acq_rel);} };
 struct Internal : Depth { Internal() : Depth(state.internal_slot) {} };
 struct ForceDepth : Depth { ForceDepth() : Depth(state.force_slot) {} };
-bool CursorGate() noexcept { return requested.load(std::memory_order_acquire) || state.applied.load(std::memory_order_acquire); }
 bool Gate() noexcept { return !DepthOf(state.internal_slot) && (requested.load(std::memory_order_acquire) || state.applied.load(std::memory_order_acquire)); }
+// Cursor/camera ownership must honour the same reentry depth as the dispatch
+// gate. It previously ignored it, so the guard's own set_lock/set_visible calls
+// re-entered LockDetour/VisibleDetour and overwrote desired_lock/desired_visible
+// with the menu's unlocked/false values. Restore then wrote "unlocked" back as
+// if it were the game's state, leaving the cursor permanently unlocked and the
+// camera look dead after the menu closed.
+bool CursorGate() noexcept { return Gate(); }
 template<class T> T Original(Id id) { return reinterpret_cast<T>(state.slots[id].original); }
 bool Match(Id id, const void* method) { return state.slots[id].hook.MatchesMethod(method); }
 
@@ -260,15 +266,49 @@ void Install() {
     native(state.visible_hook, "UnityEngine.Cursor::set_visible(System.Boolean)", reinterpret_cast<void*>(VisibleDetour), state.set_visible);
     state.installed = true;
 }
-void RestorePlayer() {
-    if (state.player && state.player_saved.load()) {
-        Internal own;
-        Invoke(state.slots[state.desired_active.load() ? Activate : Deactivate].method, state.player->Get());
-        state.player_saved.store(false);
-    }
+// A scene transition or teleport may destroy the cached PlayerInput while the
+// guard still holds a handle on it. Calling a managed instance method with a
+// dead/null instance throws, and a throw that escapes Restore() used to leave
+// state.applied latched on forever: Gate() then swallowed every key/axis event
+// and CursorGate() kept cursor lockState pinned to None for the rest of the
+// session, so the game stopped receiving input entirely.
+void DropPlayer() noexcept {
     state.player_identity.store(nullptr);
     state.player.reset();
     state.player_disabled = false;
+}
+bool RestorePlayer() noexcept {
+    bool restored = false;
+    try {
+        if (state.player && state.player_saved.load() && state.player->Get()) {
+            Internal own;
+            Invoke(state.slots[state.desired_active.load() ? Activate : Deactivate].method, state.player->Get());
+            restored = true;
+        }
+    } catch (...) {
+        // The instance is already gone, so the game has nothing left to restore.
+    }
+    state.player_saved.store(false);
+    DropPlayer();
+    return restored;
+}
+// A scene load or teleport replaces PlayerInput while the guard still owns
+// input, so the instance this guard deactivated no longer exists and the
+// replacement inherits the denied state. Give the replacement back its input,
+// but only when this guard really did deactivate a player and the game is not
+// asking for input to stay off.
+void ReconcilePlayer(bool guard_had_player) noexcept {
+    if (!guard_had_player) return;
+    try {
+        ManagedRoot current(*state.api, Invoke(state.get_player));
+        if (!current.Get()) return;
+        if (Boolean(state.get_active, current.Get())) return;
+        if (Boolean(state.slots[ForceQuery].method)) return;
+        Internal own;
+        Invoke(state.slots[Activate].method, current.Get());
+    } catch (...) {
+        // Best effort: a failed reconcile must never keep the gate latched.
+    }
 }
 void CapturePlayer() {
     auto* current = Invoke(state.get_player);
@@ -280,34 +320,60 @@ void CapturePlayer() {
         state.player = std::make_unique<ManagedRoot>(*state.api, current_root.Get());
         state.player_identity.store(state.player->Get());
     }
-    if (!state.player_saved.load()) {
-        state.desired_active.store(Boolean(state.get_active, state.player->Get()));
-        state.player_saved.store(true);
+    try {
+        if (!state.player_saved.load()) {
+            state.desired_active.store(Boolean(state.get_active, state.player->Get()));
+            state.player_saved.store(true);
+        }
+        // Deactivate emits canceled callbacks. Do it before forceDisable and let the
+        // game's original releases/zeroes run through this guard's dispatch detours.
+        Internal own;
+        const bool release_gate = Boolean(state.slots[ForceQuery].method) && !state.desired_force.load();
+        if (release_gate) ForceValue(false);
+        try { Invoke(state.slots[Deactivate].method, state.player->Get()); }
+        catch (...) { if (release_gate) ForceValue(true); throw; }
+        if (release_gate) ForceValue(true);
+        state.player_disabled = true;
+    } catch (...) {
+        // Discard a player that cannot be driven so the next Game frame resolves
+        // the replacement instance instead of retrying the dead one forever.
+        state.player_saved.store(false);
+        DropPlayer();
+        throw;
     }
-    // Deactivate emits canceled callbacks. Do it before forceDisable and let the
-    // game's original releases/zeroes run through this guard's dispatch detours.
-    Internal own;
-    const bool release_gate = Boolean(state.slots[ForceQuery].method) && !state.desired_force.load();
-    if (release_gate) ForceValue(false);
-    try { Invoke(state.slots[Deactivate].method, state.player->Get()); }
-    catch (...) { if (release_gate) ForceValue(true); throw; }
-    if (release_gate) ForceValue(true);
-    state.player_disabled = true;
 }
-void Restore() {
+// Every restore step is isolated and the gate is cleared unconditionally: the
+// game's input must come back even when a managed call fails, because a latched
+// gate is indistinguishable from a permanently dead input device.
+void Restore() noexcept {
     Internal own;
+    const auto step = [](auto&& action) noexcept {
+        try { action(); } catch (...) {}
+    };
     // Restore the game's latest request, preserving pre-existing cutscene/UI gates.
-    if (state.force_saved.load()) { ForceValue(state.desired_force.load()); state.force_saved.store(false); }
-    RestorePlayer();
-    if (state.lock_saved.load()) {
+    if (state.force_saved.load()) step([&] {
+        ForceValue(state.desired_force.load());
+        state.force_saved.store(false);
+    });
+    // The player this guard deactivated may already be destroyed by a scene
+    // load or teleport; that still counts as a guard-owned player, because the
+    // replacement PlayerInput inherited the deactivated state.
+    const bool guard_had_player = state.player_saved.load();
+    step([&] { RestorePlayer(); });
+    if (state.lock_saved.load()) step([&] {
         state.set_lock(state.desired_lock.load());
         state.lock_saved.store(false);
-    }
-    if (state.visible_saved.load()) {
+    });
+    if (state.visible_saved.load()) step([&] {
         state.set_visible(state.desired_visible.load());
         state.visible_saved.store(false);
-    }
-    if (state.applied.load()) state.reset_axes();
+    });
+    if (state.applied.load()) step([] { state.reset_axes(); });
+    // Hand input back to whatever PlayerInput the game owns now, so a
+    // replacement instance does not inherit the deactivated state.
+    step([&] { ReconcilePlayer(guard_had_player); });
+    // Publish the closed gate last, and always, so Gate()/CursorGate() can never
+    // stay latched after the menu releases input.
     state.applied.store(false, std::memory_order_release);
 }
 }
@@ -332,7 +398,10 @@ bool Tick(const Il2cpp& api, bool blocked, std::string& error) {
             if (!state.force_saved.load()) { Internal own; state.desired_force.store(Boolean(state.slots[ForceQuery].method)); state.force_saved.store(true); }
             CapturePlayer();
             { Internal own; ForceValue(true); }
-            state.set_lock(state.unlocked_mode); state.set_visible(false);
+            // The guard's own cursor capture must bypass its detours: otherwise
+            // LockDetour stores the *unlocked* mode as desired_lock and Restore
+            // writes it back, leaving the cursor permanently unlocked.
+            { Internal own; state.set_lock(state.unlocked_mode); state.set_visible(false); }
             state.reset_axes();
             state.applied.store(true, std::memory_order_release);
         } else CapturePlayer();

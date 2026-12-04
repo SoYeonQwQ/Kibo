@@ -421,6 +421,83 @@ local function scanTypesToRoute(map, city, types, isTp, originX, originY, origin
   return cx, cy, cz, ready, scanError
 end
 
+-- Playable type ids that must never be driven headlessly. Mirrors
+-- puzzle.compatibility.profile.json "excludedPlayableTypes" and the native
+-- Eligible() filter in src/features/world_puzzle.cpp. These types cannot be
+-- finished through PlayableUnitHelper without entering the real minigame, so
+-- driving them is what leaves the client stuck inside a challenge UI.
+local EXCLUDED_PLAYABLE_TYPES = {
+  [0] = true, [7] = true, [27] = true, [30] = true, [37] = true,
+}
+
+-- Native reads these straight off the unit's own config object
+-- (b.config = get_Config(); get_type()/get_stepRewards() on it). TDPlayable is a
+-- value type, so a table lookup through TDPlayableTable would need the right key
+-- field name and would silently yield nil — which used to make every filter
+-- below pass. Read the config object directly instead.
+local function playableConfig(unit)
+  local cfg
+  pcall(function() cfg = unit.Config end)
+  return cfg
+end
+
+local function playableStepRewards(cfg)
+  if not cfg then return false end
+  local sr
+  pcall(function() sr = cfg.stepRewards end)
+  if sr == nil then return false end
+  if type(sr) == "string" then return sr:find("%S") ~= nil end
+  -- A managed collection reaches Lua as userdata or as a proxy table; both
+  -- expose Count/Length, and an empty list still reports Count == 0. Testing the
+  -- collection size first is what tells "no step rewards" apart from "empty".
+  local count = tonumber(sr.Count)
+  if count ~= nil then return count > 0 end
+  local len = tonumber(sr.Length)
+  if len ~= nil then return len > 0 end
+  if type(sr) == "table" then return next(sr) ~= nil end
+  return true
+end
+
+local function playableType(cfg)
+  if not cfg then return nil end
+  local t
+  pcall(function() t = tonumber(cfg.type) end)
+  return t
+end
+
+-- Native compares createReason against EPlayableCreateReason.Worldmap exactly.
+local function worldmapReason()
+  local E = CS.Lens and CS.Lens.Gameplay and CS.Lens.Gameplay.Modules
+            and CS.Lens.Gameplay.Modules.Azur
+            and CS.Lens.Gameplay.Modules.Azur.EPlayableCreateReason
+  local v = E and E.Worldmap
+  return tonumber(v)
+end
+
+-- Same contract as world_puzzle::Eligible: only Worldmap-created, worldmap-bound
+-- playables without step rewards and outside the excluded type set may be
+-- driven. Anything else is refused so the caller skips it instead of entering a
+-- challenge that has no headless exit.
+local function playableEligible(unit)
+  local ok, verdict = pcall(function()
+    if not unit then return false end
+    if (tonumber(unit.worldmapId) or 0) <= 0 then return false end
+    local expected = worldmapReason()
+    if expected ~= nil then
+      local reason
+      pcall(function() reason = tonumber(unit.createReason) end)
+      if reason ~= expected then return false end
+    end
+    local cfg = playableConfig(unit)
+    if not cfg then return false end
+    local ptype = playableType(cfg)
+    if ptype and EXCLUDED_PLAYABLE_TYPES[ptype] then return false end
+    if playableStepRewards(cfg) then return false end
+    return true
+  end)
+  return ok and verdict == true
+end
+
 local function collectNearbyPlayables(world, targetId, cx, cy, cz, radius)
   local list = {}
   pcall(function()
@@ -446,7 +523,11 @@ local function collectNearbyPlayables(world, targetId, cx, cy, cz, radius)
         if match and uid > 0 and not (S.jengaSkippedTargets and S.jengaSkippedTargets[wid]) then
           local okFin, isFin = pcall(function() return helper.IsFinish(unit) or unit.stateComplete == true end)
           local okClaimed, allClaimed = pcall(function() return helper.IsAllRewardClaimed(unit) end)
-          if not (okFin and isFin and okClaimed and allClaimed) then
+          -- An already-running unit is never filtered out: leaving it running is
+          -- exactly the stuck state this check exists to prevent, so it must stay
+          -- in the list for drivePlayable to finish and claim.
+          local eligible = unit.isRunning == true or playableEligible(unit)
+          if eligible and not (okFin and isFin and okClaimed and allClaimed) then
             list[#list + 1] = unit
           end
         end
@@ -725,6 +806,44 @@ local function requestNode(world, map, node, t)
   end
 end
 
+-- Mirrors the native Claim() in src/features/world_puzzle.cpp: the helper expects
+-- an explicit List<Int32> of statusReward indices. Passing nil there made the
+-- claim a silent no-op, which is why auto exploration finished puzzles but never
+-- collected their chests while the standalone puzzle feature (which builds the
+-- list) worked.
+--
+-- The list instance is produced from the type of the unit's own statusReward
+-- list, so it uses whichever closed List<Int32> instantiation the running client
+-- actually has, instead of relying on a Lua generic syntax that this binding
+-- layer may not expose.
+local function listInstance(listType)
+  local made
+  pcall(function() made = CS.System.Activator.CreateInstance(listType) end)
+  if made ~= nil and tonumber(made.Count) ~= nil then return made end
+  made = nil
+  pcall(function() made = CS.System.Activator.CreateInstance(listType, 0) end)
+  if made ~= nil and tonumber(made.Count) ~= nil then return made end
+  return nil
+end
+
+local function claimPlayableRewards(helper, unit)
+  local claimed = false
+  pcall(function()
+    local cfg = playableConfig(unit)
+    if not cfg then return end
+    local rewards
+    pcall(function() rewards = cfg.statusReward end)
+    if not rewards then return end
+    local count = tonumber(rewards.Count) or 0
+    if count <= 0 then return end
+    local indices = listInstance(rewards:GetType())
+    if not indices then return end
+    for i = 0, math.min(count, 32) - 1 do indices:Add(i) end
+    claimed = helper.ClaimPlayableFinishRewards(unit, indices, -1, nil) == true
+  end)
+  return claimed
+end
+
 local function drivePlayable(t)
   local helper = CS.Lens.Gameplay.Modules.Azur.PlayableUnitHelper
   if not helper then error("Playable helper is unavailable") end
@@ -738,7 +857,13 @@ local function drivePlayable(t)
       elseif not unit.stateComplete then
         helper.SetPlayableUnitComplete(unit, 0, nil); acted = true
       elseif helper.CanClaimAllReward(unit) and not helper.IsAllRewardClaimed(unit) then
-        helper.ClaimPlayableFinishRewards(unit, nil, -1, nil); acted = true
+        -- Retry with the explicit index list first, then fall back to the
+        -- previous nil form so a client whose helper rebuilds the list
+        -- internally keeps working.
+        if not claimPlayableRewards(helper, unit) then
+          pcall(function() helper.ClaimPlayableFinishRewards(unit, nil, -1, nil) end)
+        end
+        acted = true
       end
     end
   end
@@ -890,9 +1015,25 @@ local function tick(t)
       local units = collectNearbyPlayables(world, node.id, node.x, node.y, node.z, 26)
       if #units > 0 then S.units, S.state = units, "puzzle"
       elseif node.playable then return status("Waiting for playable loading")
-      else requestNode(world, map, node, t) end
+      else
+        -- Never fall back to a raw map interaction here. For a phase-3 puzzle
+        -- target that call is the game's native "F" press, which opens the real
+        -- minigame. Exploration runs headless, so entering it leaves the client
+        -- stuck in a challenge UI with no headless exit. Playable units are the
+        -- only route exploration may drive; an interaction-based puzzle is
+        -- skipped and left for the standalone puzzle feature.
+        finishNode(false, t, "该解密点需要进入挑战，已跳过")
+        return status(S.lastError)
+      end
     else requestNode(world, map, node, t) end
   elseif S.state == "await" then
+    -- A phase-3 node only reaches "await" through the non-playable fallback,
+    -- which was removed above. Keep the guard as a backstop: re-issuing a native
+    -- interaction on a puzzle target re-opens the minigame.
+    if node.phase == 3 then
+      finishNode(false, t, "该解密点需要进入挑战，已跳过")
+      return status(S.lastError)
+    end
     if t >= S.nextInteract and S.nodeAttempts < 3 and map:IsObjectActive(node.id) == true then requestNode(world, map, node, t) end
   end
   if S.state == "puzzle" and t >= S.nextInteract and S.nodeAttempts < 8 then drivePlayable(t) end

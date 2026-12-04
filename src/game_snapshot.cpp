@@ -2,6 +2,7 @@
 #include "kibo/entity_data.hpp"
 #include "kibo/features/movement.hpp"
 #include "kibo/features/world.hpp"
+#include "kibo/features/world_puzzle.hpp"
 #include "kibo/il2cpp.hpp"
 #include "kibo/lua_bridge.hpp"
 #include <algorithm>
@@ -165,6 +166,35 @@ public:
         Require(service.Get()!=nullptr,"The scene service is unavailable");
         return Field<ManagedObject*>(service.Get(),"map","Azur.Gameplay.World.Service.Map.MapService");
     }
+    // Playable ("exploration gameplay") completion lives on the PlayableUnit, not in
+    // MapService: a field probe showed every Playable row returning
+    // EObjectCompleteState.Unknown there. Rather than re-implement the unit walk,
+    // reuse world_puzzle::ReadSnapshot(), whose finished/claimed display is confirmed
+    // correct in-game. Its UnitSnapshot.worldmap_id is the same id the collection rows
+    // carry (probe: puzzles worldmapId 1200224 == collection id 1200224), while
+    // PlayableUnit.id (10311) is an unrelated internal id.
+    struct PlayableStatus {
+        bool known{};
+        bool finished{};
+        bool claimed{};
+    };
+    std::map<int,PlayableStatus> PlayableStatesByWorldMap() {
+        std::map<int,PlayableStatus> states;
+        try {
+            const auto snapshot=world_puzzle::ReadSnapshot();
+            for (const auto& unit : snapshot.items) {
+                if (unit.worldmap_id<=0) continue;
+                auto& entry=states[unit.worldmap_id];
+                entry.known=true;
+                // A unit can appear once; keep the strongest evidence if not.
+                entry.finished=entry.finished || unit.finished;
+                entry.claimed=entry.claimed || unit.rewards_claimed;
+            }
+        } catch (const std::exception&) {
+            // No puzzle snapshot this frame: fall back to the map verdict.
+        }
+        return states;
+    }
     bool Prepared(ManagedObject* map) {
         auto method=Bind(MapNamespace,"MapService","get_IsScenePrepared",{},"System.Boolean");
         return !method || Value<bool>(method,map);
@@ -306,8 +336,24 @@ void ScanStatic(Reader& r,int world,ManagedObject* map,ManagedObject* manager) {
     auto local_ids=r.Bind(MapNamespace,"MapService","GetObjectsIdByType",{ObjectType},"@ref");
     auto complete=r.Bind(MapNamespace,"MapService","IsObjectComplete",{"System.Int32"},"System.Boolean");
     auto active=r.Bind(MapNamespace,"MapService","IsObjectActive",{"System.Int32"},"System.Boolean");
+    // IsObjectComplete collapses EObjectCompleteState to a bool, so Unknown (local
+    // cache not synced yet) reads as "not complete". Verified against the JP dump:
+    // MapService.GetObjectCompleteState returns Unknown/UnComplete/Complete, and the
+    // enum's numeric values are not in the dump, so Complete is resolved by name
+    // rather than by guessing an ordinal.
+    auto complete_state=r.Bind(MapNamespace,"MapService","GetObjectCompleteState",
+        {"System.Int32"},"Azur.Gameplay.World.Service.Map.EObjectCompleteState");
+    int complete_value{-1};
+    if (complete_state) {
+        if (auto* state_class=r.Class(MapNamespace,"EObjectCompleteState")) {
+            if (auto* field=r.api.FindField(state_class,"Complete","@enum32",true)) {
+                int value{};r.api.field_static_get_value(field,&value);complete_value=value;
+            }
+        }
+    }
     Require(ids || local_ids,"Map collection enumeration metadata is unavailable");
     Require(complete && active,"Map collection availability metadata is unavailable");
+    const auto playable_states=r.PlayableStatesByWorldMap();
     auto* enum_class=r.Class(Azur,"EWorldObjectType");Require(enum_class!=nullptr,"Map object type metadata is unavailable");
     for (const auto& category:Categories) {
         auto* field=r.api.FindField(enum_class,category.type,ObjectType,true);
@@ -330,7 +376,44 @@ void ScanStatic(Reader& r,int world,ManagedObject* map,ManagedObject* manager) {
                     auto item=Item(id,world,p,category.group,std::move(name));
                     item["type"]=type;item["type_name"]=category.type;item["name_source"]=fallback?"category":"world_spawner";
                     const bool done=r.Value<bool>(complete,map,{&id}),on=r.Value<bool>(active,map,{&id});
-                    item["completed"]=done;item["active"]=on;item["available"]=!done && on;
+                    // IsObjectComplete collapses EObjectCompleteState to a bool, so Unknown
+                    // (local object cache not synced yet) reads as "not complete". Verified
+                    // against the JP client dump: MapService.GetObjectCompleteState returns
+                    // Unknown/UnComplete/Complete. When that method is available it becomes
+                    // the authority, because Unknown must not be reported as UnComplete.
+                    bool completed=done;
+                    int complete_state_value{-1};
+                    if (complete_state && complete_value>=0) {
+                        try {
+                            auto* boxed=r.Call(complete_state,map,{&id});
+                            if (boxed) {
+                                ManagedRoot held(r.api,boxed);
+                                if (auto* raw=r.api.object_unbox(held.Get())) {
+                                    std::memcpy(&complete_state_value,raw,sizeof(complete_state_value));
+                                    completed=complete_state_value==complete_value;
+                                }
+                            }
+                        } catch (const std::exception&) {
+                            complete_state_value=-1;  // fall back to IsObjectComplete
+                        }
+                    }
+                    item["completed"]=completed;item["active"]=on;item["available"]=!completed && on;
+                    // Exploration gameplay completion comes from the puzzle feature's own
+                    // snapshot, keyed by worldmapId. PlayableUnit.id is an unrelated
+                    // internal id (probe: collection id 1200224 == puzzles worldmapId
+                    // 1200224, while PlayableUnit.id is 10311), so looking the unit up by
+                    // objectId never matches and this must go through the world map id.
+                    // Only units the scene has streamed in are present, so a distant
+                    // target stays unjudged here and keeps the map verdict.
+                    if (category.type==std::string_view("Playable")) {
+                        const auto found=playable_states.find(id);
+                        if (found!=playable_states.end() && found->second.known) {
+                            const auto& status=found->second;
+                            completed=status.finished && status.claimed;
+                            item["completed"]=completed;
+                            item["available"]=!completed && on;
+                        }
+                    }
                     if (category.group==5) {
                         try {r.CreatureMapInfo(map,id,item);}catch (const std::exception& exception) {if (errors.size()<16) errors.push_back(exception.what());}
                     }

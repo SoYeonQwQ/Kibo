@@ -1,4 +1,5 @@
 #include "kibo/game_snapshot.hpp"
+#include "kibo/frame_budget.hpp"
 #include "kibo/entity_data.hpp"
 #include "kibo/features/movement.hpp"
 #include "kibo/features/world.hpp"
@@ -7,10 +8,12 @@
 #include "kibo/lua_bridge.hpp"
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <utility>
@@ -47,16 +50,40 @@ constexpr Category Categories[]{
     {"TransferPointSmall",6,"传送锚点"}, {"TransferPointSecondary",6,"区域传送点"}, {"STP",6,"星界传送点"},
     {"FishingPoint",7,"钓鱼点"}, {"WildBuffPoint",7,"野外增益"}, {"NestCoopPoint",7,"巢穴点"}
 };
+struct StaticScan {
+    StaticScan(Il2cpp& api,int city,ManagedObject* service,ManagedObject* owner)
+        : world(city),map(api,service),manager(api,owner) {}
+    int world{},index{},total{};
+    std::size_t category{};
+    int type{};
+    Method get{};
+    ManagedRoot map,manager;
+    std::unique_ptr<ManagedRoot> list;
+    std::set<int> seen;
+    Json items=Json::array(),errors=Json::array();
+};
+struct LiveScan {
+    int world{},index{},total{};Method get{};
+    std::unique_ptr<ManagedRoot> list;
+    std::set<int> seen;
+    Json items=Json::array(),errors=Json::array();
+};
 struct State {
     Il2cpp* api{};
     std::map<std::pair<std::string,std::string>,void*> classes;
     std::map<std::string,Method> methods;
     Json snapshot = Json::object();
+    Json collection = Json::object();
+    ULONGLONG next_collection{},collection_requested{};
     Json static_items = Json::array();
     Json static_errors = Json::array();
     ULONGLONG next_snapshot{}, next_static{}, static_sampled{};
     int static_world{};
     bool static_ready{};
+    std::unique_ptr<StaticScan> scan;
+    std::unique_ptr<LiveScan> live_scan;
+    Json live_items=Json::array(),live_errors=Json::array();
+    int live_world{};ULONGLONG next_live{};
     bool snapshot_has_map{};
     const LuaBridge* lua{};
     int radar_world{};
@@ -166,18 +193,14 @@ public:
         Require(service.Get()!=nullptr,"The scene service is unavailable");
         return Field<ManagedObject*>(service.Get(),"map","Azur.Gameplay.World.Service.Map.MapService");
     }
-    // Playable ("exploration gameplay") completion lives on the PlayableUnit, not in
+    // Exploration gameplay ("Playable") completion lives on the PlayableUnit, not in
     // MapService: a field probe showed every Playable row returning
-    // EObjectCompleteState.Unknown there. Rather than re-implement the unit walk,
-    // reuse world_puzzle::ReadSnapshot(), whose finished/claimed display is confirmed
-    // correct in-game. Its UnitSnapshot.worldmap_id is the same id the collection rows
-    // carry (probe: puzzles worldmapId 1200224 == collection id 1200224), while
-    // PlayableUnit.id (10311) is an unrelated internal id.
-    struct PlayableStatus {
-        bool known{};
-        bool finished{};
-        bool claimed{};
-    };
+    // EObjectCompleteState.Unknown. Reuse world_puzzle::ReadSnapshot(), whose
+    // finished/claimed display is confirmed correct in-game. Its UnitSnapshot
+    // carries worldmap_id, which is the id the collection rows use (probe:
+    // puzzles worldmapId 1200224 == collection id 1200224), while PlayableUnit.id
+    // (10311) is an unrelated internal id.
+    struct PlayableStatus { bool known{}, finished{}, claimed{}; };
     std::map<int,PlayableStatus> PlayableStatesByWorldMap() {
         std::map<int,PlayableStatus> states;
         try {
@@ -186,7 +209,6 @@ public:
                 if (unit.worldmap_id<=0) continue;
                 auto& entry=states[unit.worldmap_id];
                 entry.known=true;
-                // A unit can appear once; keep the strongest evidence if not.
                 entry.finished=entry.finished || unit.finished;
                 entry.claimed=entry.claimed || unit.rewards_claimed;
             }
@@ -330,128 +352,135 @@ Json Item(int id,int world,Vec3 p,int group,std::string name) {
     return {{"id",id},{"world_id",world},{"name",std::move(name)}, {"x",p.x},{"y",p.y},{"z",p.z},
         {"distance",nullptr},{"group",group},{"available",nullptr},{"visited",movement::CollectionVisited(world,id)},{"shiny",nullptr}};
 }
-void ScanStatic(Reader& r,int world,ManagedObject* map,ManagedObject* manager) {
-    auto items=Json::array(),errors=Json::array();std::set<int> seen;
+void AdvanceStatic(Reader& r) {
+    auto& job=*state.scan;
+    int world=job.world;
+    auto* map=job.map.Get();auto* manager=job.manager.Get();
+    Require(r.WorldId()==world && r.Map()==map && r.Prepared(map),"The scene changed during collection scanning");
+    auto& items=job.items;auto& errors=job.errors;
     auto ids=r.Bind(MapNamespace,"MapService","GetObjectsIdByType",{"System.Int32",ObjectType},"@ref");
     auto local_ids=r.Bind(MapNamespace,"MapService","GetObjectsIdByType",{ObjectType},"@ref");
     auto complete=r.Bind(MapNamespace,"MapService","IsObjectComplete",{"System.Int32"},"System.Boolean");
     auto active=r.Bind(MapNamespace,"MapService","IsObjectActive",{"System.Int32"},"System.Boolean");
+    Require(ids || local_ids,"Map collection enumeration metadata is unavailable");
+    Require(complete && active,"Map collection availability metadata is unavailable");
     // IsObjectComplete collapses EObjectCompleteState to a bool, so Unknown (local
-    // cache not synced yet) reads as "not complete". Verified against the JP dump:
-    // MapService.GetObjectCompleteState returns Unknown/UnComplete/Complete, and the
-    // enum's numeric values are not in the dump, so Complete is resolved by name
-    // rather than by guessing an ordinal.
+    // object cache not synced) reads as "not complete". The three-state method is
+    // authoritative when available: only Complete counts.
     auto complete_state=r.Bind(MapNamespace,"MapService","GetObjectCompleteState",
         {"System.Int32"},"Azur.Gameplay.World.Service.Map.EObjectCompleteState");
     int complete_value{-1};
     if (complete_state) {
-        if (auto* state_class=r.Class(MapNamespace,"EObjectCompleteState")) {
+        if (auto* state_class=r.Class(MapNamespace,"EObjectCompleteState"))
             if (auto* field=r.api.FindField(state_class,"Complete","@enum32",true)) {
                 int value{};r.api.field_static_get_value(field,&value);complete_value=value;
             }
-        }
     }
-    Require(ids || local_ids,"Map collection enumeration metadata is unavailable");
-    Require(complete && active,"Map collection availability metadata is unavailable");
     const auto playable_states=r.PlayableStatesByWorldMap();
     auto* enum_class=r.Class(Azur,"EWorldObjectType");Require(enum_class!=nullptr,"Map object type metadata is unavailable");
-    for (const auto& category:Categories) {
-        auto* field=r.api.FindField(enum_class,category.type,ObjectType,true);
-        if (!field) {errors.push_back(std::string("Missing object type: ")+category.type);continue;}
-        int type{};r.api.field_static_get_value(field,&type);
+    FrameBudget budget(24);
+    while (job.category<std::size(Categories) && budget.Take()) {
+        const auto& category=Categories[job.category];
         try {
-            ManagedRoot list(r.api,ids?r.Call(ids,map,{&world,&type}):r.Call(local_ids,map,{&type}));
-            if (!list.Get()) continue;
-            const auto count=r.On(list.Get(),"get_Count",{},"System.Int32"),get=r.On(list.Get(),"get_Item",{"System.Int32"},"System.Int32");
-            const int total=r.Value<int>(count,list.Get());Require(total>=0 && total<=100000,"Map object count is invalid");
-            for (int i=0;i<total;++i) {
-                int id=r.Value<int>(get,list.Get(),{&i});
-                if (id<=0 || !seen.insert(id).second) continue;
-                try {
-                    int spawner{};auto p=r.Position(id,world,map,manager,&spawner);
-                    std::string name;
-                    try {name=r.MapName(spawner);} catch (const std::exception& exception) {if (errors.size()<16) errors.push_back(exception.what());}
-                    const bool fallback=name.empty();
-                    if (fallback) name=category.label;
-                    auto item=Item(id,world,p,category.group,std::move(name));
-                    item["type"]=type;item["type_name"]=category.type;item["name_source"]=fallback?"category":"world_spawner";
-                    const bool done=r.Value<bool>(complete,map,{&id}),on=r.Value<bool>(active,map,{&id});
-                    // IsObjectComplete collapses EObjectCompleteState to a bool, so Unknown
-                    // (local object cache not synced yet) reads as "not complete". Verified
-                    // against the JP client dump: MapService.GetObjectCompleteState returns
-                    // Unknown/UnComplete/Complete. When that method is available it becomes
-                    // the authority, because Unknown must not be reported as UnComplete.
-                    bool completed=done;
-                    int complete_state_value{-1};
-                    if (complete_state && complete_value>=0) {
-                        try {
-                            auto* boxed=r.Call(complete_state,map,{&id});
-                            if (boxed) {
-                                ManagedRoot held(r.api,boxed);
-                                if (auto* raw=r.api.object_unbox(held.Get())) {
-                                    std::memcpy(&complete_state_value,raw,sizeof(complete_state_value));
-                                    completed=complete_state_value==complete_value;
-                                }
-                            }
-                        } catch (const std::exception&) {
-                            complete_state_value=-1;  // fall back to IsObjectComplete
-                        }
-                    }
-                    item["completed"]=completed;item["active"]=on;item["available"]=!completed && on;
-                    // Exploration gameplay completion comes from the puzzle feature's own
-                    // snapshot, keyed by worldmapId. PlayableUnit.id is an unrelated
-                    // internal id (probe: collection id 1200224 == puzzles worldmapId
-                    // 1200224, while PlayableUnit.id is 10311), so looking the unit up by
-                    // objectId never matches and this must go through the world map id.
-                    // Only units the scene has streamed in are present, so a distant
-                    // target stays unjudged here and keeps the map verdict.
-                    if (category.type==std::string_view("Playable")) {
-                        const auto found=playable_states.find(id);
-                        if (found!=playable_states.end() && found->second.known) {
-                            const auto& status=found->second;
-                            completed=status.finished && status.claimed;
-                            item["completed"]=completed;
-                            item["available"]=!completed && on;
-                        }
-                    }
-                    if (category.group==5) {
-                        try {r.CreatureMapInfo(map,id,item);}catch (const std::exception& exception) {if (errors.size()<16) errors.push_back(exception.what());}
-                    }
-                    items.push_back(std::move(item));
-                } catch (const std::exception& exception) {
-                    if (errors.size()<16) errors.push_back(std::to_string(id)+": "+exception.what());
-                }
+            if (!job.list) {
+                auto* field=r.api.FindField(enum_class,category.type,ObjectType,true);
+                if (!field) {errors.push_back(std::string("Missing object type: ")+category.type);++job.category;continue;}
+                r.api.field_static_get_value(field,&job.type);
+                job.list=std::make_unique<ManagedRoot>(r.api,ids?r.Call(ids,map,{&world,&job.type}):r.Call(local_ids,map,{&job.type}));
+                if (!job.list->Get()) {job.list.reset();++job.category;continue;}
+                job.get=r.On(job.list->Get(),"get_Item",{"System.Int32"},"System.Int32");
+                job.total=r.Value<int>(r.On(job.list->Get(),"get_Count",{},"System.Int32"),job.list->Get());
+                Require(job.total>=0 && job.total<=100000,"Map object count is invalid");job.index=0;
             }
+            if (job.index>=job.total) {job.list.reset();++job.category;continue;}
+            int index=job.index++;
+            int id=r.Value<int>(job.get,job.list->Get(),{&index});
+            if (id<=0 || !job.seen.insert(id).second) continue;
+            try {
+                int spawner{};auto p=r.Position(id,world,map,manager,&spawner);
+                std::string name;
+                try {name=r.MapName(spawner);} catch (const std::exception& exception) {if (errors.size()<16) errors.push_back(exception.what());}
+                const bool fallback=name.empty();if (fallback) name=category.label;
+                auto item=Item(id,world,p,category.group,std::move(name));
+                item["type"]=job.type;item["type_name"]=category.type;item["name_source"]=fallback?"category":"world_spawner";
+                const bool done=r.Value<bool>(complete,map,{&id}),on=r.Value<bool>(active,map,{&id});
+                bool completed=done;
+                if (complete_state && complete_value>=0) {
+                    try {
+                        auto* boxed=r.Call(complete_state,map,{&id});
+                        if (boxed) {
+                            ManagedRoot held(r.api,boxed);
+                            int value{-1};
+                            if (auto* raw=r.api.object_unbox(held.Get())) {
+                                std::memcpy(&value,raw,sizeof(value));
+                                completed=value==complete_value;
+                            }
+                        }
+                    } catch (const std::exception&) {
+                        completed=done;
+                    }
+                }
+                item["completed"]=completed;item["active"]=on;item["available"]=!completed && on;
+                // Exploration gameplay completion comes from the puzzle snapshot, keyed
+                // by worldmapId. Only streamed-in units are present, so a distant target
+                // keeps the map verdict computed above.
+                if (category.type==std::string_view("Playable")) {
+                    const auto found=playable_states.find(id);
+                    if (found!=playable_states.end() && found->second.known) {
+                        const auto& status=found->second;
+                        completed=status.finished && status.claimed;
+                        item["completed"]=completed;
+                        item["available"]=!completed && on;
+                    }
+                }
+                if (category.group==5) {
+                    try {r.CreatureMapInfo(map,id,item);}catch (const std::exception& exception) {if (errors.size()<16) errors.push_back(exception.what());}
+                }
+                items.push_back(std::move(item));
+            } catch (const std::exception& exception) {if (errors.size()<16) errors.push_back(std::to_string(id)+": "+exception.what());}
         } catch (const std::exception& exception) {
             if (errors.size()<16) errors.push_back(std::string(category.type)+": "+exception.what());
+            job.list.reset();++job.category;
         }
     }
+    if (job.category<std::size(Categories)) return;
+    Require(r.WorldId()==world,"The world changed during collection scanning");
     state.static_items=std::move(items);state.static_errors=std::move(errors);
     state.static_world=world;state.static_sampled=GetTickCount64();state.static_ready=true;
-    state.next_static=state.static_sampled+3000;
+    state.next_static=state.static_sampled+3000;state.next_snapshot=state.next_collection=0;state.scan.reset();
 }
-void AppendCreatures(Reader& r,int world,Json& items,Json& errors) {
-    auto method=r.Bind(BigWorld,"EntityManager","GetAllMonsters",{},"@ref",true);
-    if (!method) {errors.push_back("Live creature enumeration metadata is unavailable");return;}
-    ManagedRoot list(r.api,r.Call(method));if (!list.Get()) return;
-    const int count=r.Value<int>(r.On(list.Get(),"get_Count",{},"System.Int32"),list.Get());
-    Require(count>=0 && count<=100000,"Live creature count is invalid");
-    auto get=r.On(list.Get(),"get_Item",{"System.Int32"},"Lens.Gameplay.Modules.BigWorld.EntityHandle");
-    unsigned found{};std::set<int> seen;
-    for (int i=0;i<count && found<256;++i) {
+void AdvanceCreatures(Reader& r) {
+    auto& job=*state.live_scan;const int world=job.world;
+    Require(r.WorldId()==world,"The world changed during live creature scanning");
+    if (!job.list) {
+        auto method=r.Bind(BigWorld,"EntityManager","GetAllMonsters",{},"@ref",true);
+        Require(method!=nullptr,"Live creature enumeration metadata is unavailable");
+        job.list=std::make_unique<ManagedRoot>(r.api,r.Call(method));
+        if (job.list->Get()) {
+            job.total=r.Value<int>(r.On(job.list->Get(),"get_Count",{},"System.Int32"),job.list->Get());
+            Require(job.total>=0 && job.total<=100000,"Live creature count is invalid");
+            job.get=r.On(job.list->Get(),"get_Item",{"System.Int32"},"Lens.Gameplay.Modules.BigWorld.EntityHandle");
+        }
+    }
+    FrameBudget budget(4);
+    while (job.index<job.total && budget.Take()) {
+        int i=job.index++;
         try {
-            ManagedRoot handle(r.api,r.Call(get,list.Get(),{&i}));
+            ManagedRoot handle(r.api,r.Call(job.get,job.list->Get(),{&i}));
             if (!handle.Get() || !r.Value<bool>(r.On(handle.Get(),"IsValid",{},"System.Boolean"),handle.Get())) continue;
             ManagedRoot data(r.api,r.EntityData(handle.Get()));if (!data.Get() || !(r.HitPoints(data.Get())>0)) continue;
             const int id=r.Value<int>(r.On(data.Get(),"get_entityId",{},"System.Int32"),data.Get());
-            if (id<=0 || !seen.insert(id).second) continue;
+            if (id<=0 || !job.seen.insert(id).second) continue;
             auto p=r.EntityPosition(data.Get());auto name=r.Text(r.On(data.Get(),"get_configName",{},"System.String"),data.Get());
             auto item=Item(-id,world,p,5,std::move(name));item["source"]="live_entity";item["active"]=true;item["completed"]=false;item["available"]=true;
             auto shiny=r.On(data.Get(),"get_IsFlash",{},"System.Boolean");
             if (shiny) item["shiny"]=r.Value<bool>(shiny,data.Get());
-            items.push_back(std::move(item));++found;
-        } catch (const std::exception& exception) {if (errors.size()<16) errors.push_back(exception.what());}
+            job.items.push_back(std::move(item));
+        } catch (const std::exception& exception) {if (job.errors.size()<16) job.errors.push_back(exception.what());}
     }
+    if (job.index<job.total) return;
+    state.live_items=std::move(job.items);state.live_errors=std::move(job.errors);state.live_world=world;
+    state.next_live=GetTickCount64()+500;state.next_snapshot=state.next_collection=0;state.live_scan.reset();
 }
 bool RadarMatches(const Json& job,int world) {
     return job.is_object() && state.radar_token && state.radar_world==world &&
@@ -546,9 +575,22 @@ Json Collection(Reader& r,const LuaBridge& lua) {
         ManagedRoot map(r.api,r.Map());Require(map.Get()!=nullptr,"The map service is unavailable");
         Require(r.Prepared(map.Get()),"The scene map is still loading");
         ManagedRoot manager(r.api,r.MapManager());
-        if (world!=state.static_world || GetTickCount64()>=state.next_static || !state.static_ready) ScanStatic(r,world,map.Get(),manager.Get());
+        if (world!=state.static_world) {
+            state.scan.reset();state.static_items=Json::array();state.static_errors=Json::array();
+            state.static_world=world;state.static_ready=false;
+        }
+        if (!state.scan && (GetTickCount64()>=state.next_static || !state.static_ready))
+            state.scan=std::make_unique<StaticScan>(r.api,world,map.Get(),manager.Get());
         auto items=state.static_items,errors=state.static_errors;
-        AppendCreatures(r,world,items,errors);
+        if (state.live_world!=world) {
+            state.live_scan.reset();state.live_items=Json::array();state.live_errors=Json::array();
+            state.live_world=world;state.next_live=0;
+        }
+        if (!state.live_scan && GetTickCount64()>=state.next_live) {
+            state.live_scan=std::make_unique<LiveScan>();state.live_scan->world=world;
+        }
+        for (const auto& item:state.live_items) items.push_back(item);
+        for (const auto& error:state.live_errors) if (errors.size()<16) errors.push_back(error);
         try {MergeRadar(r,lua,world,items,result);}catch (const std::exception& exception) {DropRadarRows();result["radar_error"]=exception.what();}
         Vec3 origin{};bool has_origin=false;
         try {origin=r.PlayerPosition();has_origin=true;}catch (const std::exception& exception) {result["distance_error"]=exception.what();}
@@ -564,7 +606,8 @@ Json Collection(Reader& r,const LuaBridge& lua) {
             return a["distance"].get<double>()<b["distance"].get<double>();
         });
         Require(r.WorldId()==world,"The world changed during collection scanning");
-        result["ready"]=true;result["total"]=items.size();result["items"]=std::move(items);
+        result["scanning"]=result.value("scanning",false) || bool(state.scan) || bool(state.live_scan);
+        result["ready"]=state.static_ready;result["total"]=items.size();result["items"]=std::move(items);
         result["sampled_at_ms"]=state.static_sampled;result["errors"]=std::move(errors);
     } catch (const std::exception& exception) {DropRadarRows();result["error"]=exception.what();}
     return result;
@@ -572,6 +615,23 @@ Json Collection(Reader& r,const LuaBridge& lua) {
 
 // Observational only: no tick/status/start functions are called and no CS access
 // occurs. rawget avoids triggering a script table's metatable or lazy loader.
+constexpr char PetCatalogLookup[] = R"lua(
+local ok, count = pcall(function()
+  local store = _G.L_CatalogStore
+  if not store then return nil end
+  local data = store.data or store.m_data
+  if not data and type(store.getData) == 'function' then data = store:getData() end
+  local catalog = data and data.petCatalog
+  local entry = catalog and (catalog[petId] or catalog[tostring(petId)])
+  if not entry then return nil end
+  return tonumber(entry.obtainCount or entry.obtain_count)
+end)
+if not ok or not count or count < 0 or count > 2147483647 or count % 1 ~= 0 then
+  return 'unknown'
+end
+return string.format('%.0f', count)
+)lua";
+
 constexpr char LuaStatus[] = R"lua(
 local function quote(v)
   return '"' .. v:gsub('[%z\1-\31\\"]', function(c)
@@ -717,15 +777,143 @@ void SkinSelections(Json& result) {
 }
 }
 
+void Tick(Il2cpp& api) {
+    if (!api.IsGameThread() || state.api!=&api) return;
+    if (GetTickCount64()-state.collection_requested>2000) {
+        state.scan.reset();state.live_scan.reset();return;
+    }
+    try {if (state.scan) {Reader reader(api);AdvanceStatic(reader);}}
+    catch (const std::exception& exception) {
+        state.static_errors=Json::array({exception.what()});state.scan.reset();
+        state.next_static=GetTickCount64()+1000;state.next_snapshot=state.next_collection=0;
+    }
+    try {if (state.live_scan) {Reader reader(api);AdvanceCreatures(reader);}}
+    catch (const std::exception& exception) {
+        state.live_errors=Json::array({exception.what()});state.live_scan.reset();
+        state.next_live=GetTickCount64()+1000;state.next_snapshot=state.next_collection=0;
+    }
+}
+
+Json CaptureCollection(Il2cpp& api,const LuaBridge& lua) {
+    if (!api.IsGameThread()) return {{"ready",false},{"error","Collection snapshots require the Unity game thread"}};
+    SelectRuntime(api);state.lua=&lua;const auto now=GetTickCount64();state.collection_requested=now;
+    Reader reader(api);bool same_world=false;
+    try {same_world=reader.WorldId()==state.static_world;}catch (const std::exception&) {}
+    if (same_world && now<state.next_collection) return state.collection;
+    state.collection=Collection(reader,lua);state.next_collection=now+500;
+    return state.collection;
+}
+
 Json Capture(Il2cpp& api,const LuaBridge& lua,bool collect_map) {
     if (!api.IsGameThread()) return {{"status",{{"error","Game snapshots require the Unity game thread"}}}};
     SelectRuntime(api);const auto now=GetTickCount64();
     if (now<state.next_snapshot&&state.snapshot_has_map==collect_map) return state.snapshot;
-    state.next_snapshot=now+500;state.lua=&lua;Reader reader(api);
+    state.next_snapshot=now+500;state.lua=&lua;
     Json snapshot{{"sampled_at_ms",now}};
-    if(collect_map)snapshot["collection"]=Collection(reader,lua);
+    if(collect_map)snapshot["collection"]=CaptureCollection(api,lua);
     LuaSnapshot(lua,snapshot);SkinSelections(snapshot);
     state.snapshot_has_map=collect_map;state.snapshot=std::move(snapshot);return state.snapshot;
+}
+
+bool ReadPetCatalog(const LuaBridge& lua, int id, int& count, std::string& error) {
+    if (id <= 0) { error = "请输入有效的奇波 ID"; return false; }
+    const auto script = "local petId=" + std::to_string(id) + "\n" + PetCatalogLookup;
+    std::string value;
+    if (!lua.Evaluate(script, value, error)) {
+        error = "奇波图鉴暂不可用";
+        return false;
+    }
+    const auto end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, count);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || count < 0) {
+        error = "当前图鉴中没有可读取的捕捉次数";
+        return false;
+    }
+    return true;
+}
+
+Json ReadMapCursor(Il2cpp& api) {
+    if (!api.IsGameThread()) return {{"error", "地图坐标需要在游戏线程读取"}};
+    SelectRuntime(api);
+    Reader reader(api);
+    try {
+        const auto shown = reader.Bind("Azur.Gameplay.UI", "UIManager", "IsPageShowed",
+                                       {"System.String"}, "System.Boolean", true);
+        ManagedRoot name(api, api.string_new("pageBigMap"));
+        Require(name.Get() != nullptr, "无法读取大地图");
+        if (!reader.Value<bool>(shown, nullptr, {name.Get()})) return {{"error", "请先打开游戏大地图"}};
+
+        const auto get_page = reader.Bind("Azur.Gameplay.UI", "UIManager", "GetPage",
+                                          {"System.String"}, "Azur.Gameplay.UI.Page", true);
+        ManagedRoot page(api, reader.Call(get_page, nullptr, {name.Get()}));
+        Require(page.Get() && api.object_get_class(page.Get()) == reader.Class("Lens.Gameplay.UI", "PageBigMap"),
+                "无法读取大地图界面");
+        constexpr auto map_data_type = "Lens.Gameplay.UI.Map.MapBuilderData";
+        ManagedRoot data(api, reader.Field<ManagedObject*>(page.Get(), "mapData", map_data_type));
+        ManagedRoot rect(api, reader.Field<ManagedObject*>(page.Get(), "m_imgMap", "UnityEngine.RectTransform"));
+        Require(rect.Get() && data.Get(), "大地图尚未加载");
+        const auto scene = reader.Field<int>(data.Get(), "sceneId", "System.Int32");
+        Require(scene > 0 && scene == reader.WorldId(), "大地图与当前场景不一致");
+
+        struct Vec2 { float x{}, y{}; };
+        static_assert(sizeof(Vec2) == 8);
+        const auto verify_vector = [&](const char* name, std::initializer_list<const char*> axes) {
+            const auto klass = reader.Class("UnityEngine", name);
+            std::uint32_t alignment{};
+            Require(klass && api.class_is_valuetype(klass) &&
+                    api.class_value_size(klass, &alignment) == axes.size() * sizeof(float),
+                    "地图坐标类型大小不匹配");
+            std::size_t first_offset{}, index{};
+            for (const auto axis : axes) {
+                const auto field = api.FindField(klass, axis, "System.Single", false);
+                Require(field != nullptr, "地图坐标字段暂不可用");
+                const auto offset = api.field_get_offset(field);
+                if (index == 0) first_offset = offset;
+                Require(offset == first_offset + index * sizeof(float), "地图坐标字段布局不匹配");
+                ++index;
+            }
+        };
+        verify_vector("Vector2", {"x", "y"});
+        verify_vector("Vector3", {"x", "y", "z"});
+
+        const HWND window = GetForegroundWindow();
+        DWORD pid{};
+        GetWindowThreadProcessId(window, &pid);
+        POINT cursor{};
+        RECT bounds{};
+        Require(window && pid == GetCurrentProcessId() && GetCursorPos(&cursor) &&
+                ScreenToClient(window, &cursor) && GetClientRect(window, &bounds),
+                "请将游戏窗口置于前台");
+        const auto width = bounds.right - bounds.left;
+        const auto height = bounds.bottom - bounds.top;
+        Require(width > 0 && height > 0 && PtInRect(&bounds, cursor), "光标不在游戏窗口内");
+
+        const auto screen_width = reader.Value<int>(
+            reader.Bind("UnityEngine", "Screen", "get_width", {}, "System.Int32", true));
+        const auto screen_height = reader.Value<int>(
+            reader.Bind("UnityEngine", "Screen", "get_height", {}, "System.Int32", true));
+        Require(screen_width > 0 && screen_height > 0, "游戏画面尺寸暂不可用");
+        Vec2 screen{static_cast<float>(cursor.x) * screen_width / width,
+                    static_cast<float>(height - cursor.y) * screen_height / height};
+        Vec2 local{};
+        const auto get_camera = reader.Bind("Lens.Framework.Managers", "CameraManager", "get_uiCamera",
+                                            {}, "UnityEngine.Camera", true);
+        ManagedRoot camera(api, get_camera ? reader.Call(get_camera) : nullptr);
+        const auto screen_to_local = reader.Bind("UnityEngine", "RectTransformUtility",
+            "ScreenPointToLocalPointInRectangle",
+            {"UnityEngine.RectTransform", "UnityEngine.Vector2", "UnityEngine.Camera", "UnityEngine.Vector2&"},
+            "System.Boolean", true);
+        Require(reader.Value<bool>(screen_to_local, nullptr, {rect.Get(), &screen, camera.Get(), &local}),
+                "无法投影光标坐标");
+        Vec3 input{local.x, local.y, 0};
+        const auto to_world = reader.Bind("Lens.Gameplay.UI.Map", "MapBuilderData", "LocalToWorld",
+                                          {"UnityEngine.Vector3"}, "UnityEngine.Vector3");
+        const auto point = reader.Value<Vec3>(to_world, data.Get(), {&input});
+        Require(Finite(point), "地图坐标无效");
+        return {{"ready", true}, {"x", point.x}, {"z", point.z}};
+    } catch (const std::exception& e) {
+        return {{"error", e.what()}};
+    }
 }
 void Reset() {DropRadarRows();state=State{};}
 bool PreflightBindings(Il2cpp& api,std::string& error) {
@@ -768,7 +956,7 @@ bool RefreshCollection(Il2cpp& api,const LuaBridge& lua,std::string& error) {
     error.clear();
     if (!api.IsGameThread()) {error="Collection scans require the Unity game thread";return false;}
     SelectRuntime(api);DropRadarRows();state.lua=&lua;
-    state.static_ready=false;state.next_static=state.next_snapshot=0;
+    state.live_scan.reset();state.next_live=0;state.scan.reset();state.static_ready=false;state.next_static=state.next_snapshot=state.next_collection=0;
     state.static_items=Json::array();state.static_errors=Json::array();
     state.radar_world=0;state.radar_sequence=0;state.radar_token=0;state.radar_indices.clear();
     try {

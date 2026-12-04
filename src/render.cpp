@@ -219,8 +219,8 @@ struct RenderBridge::State {
     unsigned in_flight{}; // routing_lock
     std::atomic_bool enabled{}, ready{}, menu{true}, game_posted{}, destroyed{};
     std::atomic<HWND> window{};
-    std::atomic_uint menu_binding{VK_INSERT};
-    hotkeys::ShortcutState menu_shortcut; // shortcut_lock, Worker and Present.
+    std::atomic_uint menu_binding{hotkeys::default_menu_key};
+    hotkeys::ShortcutState menu_shortcut, menu_close_shortcut; // shortcut_lock, Worker and Present.
     std::atomic_bool menu_request{};
     bool owner_menu{}, owns_capture{}; // Window owner thread only.
     std::array<bool, 256> game_keys{}, menu_keys{};
@@ -480,15 +480,39 @@ struct RenderBridge::State {
 
     void PollMenu() noexcept {
         if (!enabled.load(std::memory_order_acquire) || destroyed.load(std::memory_order_acquire)) return;
-        bool pressed{};
+        bool pressed{}, close_pressed{};
         {
             ExclusiveLock guard(shortcut_lock);
+            // 紧急放行：End 键走物理采样，游戏已经不吃按键时仍然有效。
+            static bool end_down{};
+            const bool end_now = (GetAsyncKeyState(VK_END) & 0x8000) != 0;
+            if (end_now && !end_down) menu_input::RequestFullReset();
+            end_down = end_now;
             const auto binding = MenuBinding();
-            const auto frame = hotkeys::ReadShortcutFrame(window.load(std::memory_order_acquire), binding);
+            auto frame = hotkeys::ReadShortcutFrame(window.load(std::memory_order_acquire), binding);
+            menu_input::Request(OwnsInput());
             menu_focused.store(frame.active, std::memory_order_relaxed);
-            pressed = hotkeys::ShortcutPressed(binding, menu_shortcut, frame, hotkeys::Capturing());
+            const bool capturing = hotkeys::Capturing();
+            pressed = hotkeys::ShortcutPressed(binding, menu_shortcut, frame, capturing);
+            constexpr hotkeys::Binding close_binding{VK_END};
+            if (binding.vk != VK_END) frame.down[VK_END] = (GetAsyncKeyState(VK_END) & 0x8000) != 0;
+            close_pressed = hotkeys::ShortcutPressed(close_binding, menu_close_shortcut, frame, capturing);
         }
-        if (pressed) ToggleMenu();
+        if (close_pressed && menu.load(std::memory_order_acquire)) SetMenu(false);
+        else if (pressed) ToggleMenu();
+        else if (close_pressed) menu_input::RequestRestore();
+        // 除了绑定的菜单键，Insert 也始终可切换（物理采样）：避免热键被改成 PageUp 后
+        // 用户按 Insert 打不开/关不掉菜单，看起来像“游戏无法操控”。
+        {
+            static bool insert_down{};
+            const bool insert_now = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
+            if (insert_now && !insert_down && !hotkeys::Capturing()) {
+                if (!pressed && !close_pressed) ToggleMenu();
+                insert_down = insert_now;
+                return;
+            }
+            insert_down = insert_now;
+        }
     }
 
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM key, LPARAM flags) noexcept {

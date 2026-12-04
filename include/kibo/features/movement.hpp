@@ -13,7 +13,7 @@ bool Action(std::string_view key, std::string& error);
 bool Teleport(double x, double y, double z, std::string& error);
 bool GetPosition(double& x, double& y, double& z, std::string& error);
 bool TeleportToGround(double x, double z, std::string& error);
-void Tick();
+bool Tick(std::string& action_output);
 bool Stop(std::string& error);
 bool Available(std::string_view key);
 std::string Reason(std::string_view key);

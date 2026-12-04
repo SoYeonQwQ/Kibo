@@ -7,6 +7,12 @@ namespace kibo::game_snapshot {
 // These entry points run only on the verified Unity game thread. Their returned
 // JSON contains native values; Render must consume a published copy of it.
 nlohmann::json Capture(Il2cpp& api, const LuaBridge& lua, bool collect_map = true);
+// Advances pending map work within a bounded slice on the game thread.
+void Tick(Il2cpp& api);
+// Collection consumers avoid unrelated Lua status and wardrobe snapshots.
+nlohmann::json CaptureCollection(Il2cpp& api, const LuaBridge& lua);
+nlohmann::json ReadMapCursor(Il2cpp& api);
+bool ReadPetCatalog(const LuaBridge& lua, int id, int& count, std::string& error);
 void Reset();
 // Original collection scan: refresh native rows and start kind-2 radar with
 // auto-teleport explicitly disabled. Binds returned jobs to this world/request.

@@ -1,4 +1,5 @@
 #include "kibo/features/movement.hpp"
+#include "kibo/frame_budget.hpp"
 #include "kibo/features/world_map.hpp"
 #include "kibo/features/esp_geometry.hpp"
 #include "kibo/il2cpp.hpp"
@@ -42,7 +43,7 @@ std::map<std::string, std::string, std::less<>> reasons;
 std::map<std::string, bool, std::less<>> capabilities;
 struct Mark { float x{}, y{}, top{}; unsigned color{}; std::string label; esp::Rect bounds; bool has_bounds{}; };
 struct Display { std::vector<Mark> marks; float width{}, height{}; bool lines{}, boxes{}; };
-Display display;
+std::shared_ptr<const Display> display;
 std::atomic<bool> input_captured{};
 std::atomic_bool menu_input_blocked{};
 std::atomic<bool> initialized{};
@@ -54,7 +55,7 @@ bool esp_monsters{true}, esp_items{true}, esp_lines{}, esp_boxes{true}, esp_name
 Vec3 teleport_position{}, flight_position{};
 bool tp_snap_ground{true};
 LARGE_INTEGER last_tick{}, frequency{};
-ULONGLONG next_visual{}, next_uid{}, next_esp{}, next_metadata_retry{};
+ULONGLONG next_visual{}, next_uid{}, next_metadata_retry{};
 
 void Fail(std::string message) { throw std::runtime_error(std::move(message)); }
 void Require(bool condition, std::string_view message) { if (!condition) Fail(std::string(message)); }
@@ -699,6 +700,23 @@ bool esp_hp{},esp_toughness{},esp_shiny{};
 bool esp_chests{},esp_teleport{};
 struct MapMark { Vec3 position; int group{}; std::string label; int id{}; bool complete{},active{true}; int extra_id{}; };
 std::vector<MapMark> map_marks; int map_world{}; ULONGLONG next_map{};
+FrameWorkRequest collect_next_scan;
+Root collect_next_map;
+int collect_next_world{};
+struct MapScan {
+    Root map,list;
+    std::vector<MapMark> found;
+    std::set<int> seen;
+    std::size_t category{};
+    int index{},total{};Method item{};bool active{};
+} map_scan;
+void CancelCollectNext() {
+    collect_next_scan.Cancel();
+    collect_next_map.Reset();
+    collect_next_world=0;
+    map_scan=MapScan{};
+    next_map=0;
+}
 std::map<int,std::set<int>> collect_visited;int collect_group{};bool collect_available{true};std::string collect_keyword;
 struct CollectionExtras {
     int world{};
@@ -741,7 +759,7 @@ int renderer_refresh_cursor{};
 void RefreshRendererCaches(ULONGLONG now) {
     // List membership is much more expensive than reading existing bounds.
     // Share both hierarchy calls and managed array reads across this ESP pass.
-    unsigned scans=4,elements=64;
+    unsigned scans=1,elements=16;
     auto next=rendered_entities.upper_bound(renderer_refresh_cursor);
     for(std::size_t visited=0;visited<rendered_entities.size() && elements;++visited) {
         if(next==rendered_entities.end()) next=rendered_entities.begin();
@@ -830,17 +848,21 @@ std::string MapObjectName(int spawner,int id,std::string_view fallback) {
     return std::string(fallback)+" #"+std::to_string(id);
 }
 void RefreshMap() {
-    Root world(Call("world.instance")); Require(world.Get()!=nullptr,"World is unavailable");
-    int city=Value<int>("world.id",world.Get());
-    const auto now=GetTickCount64();
-    if(city==map_world && now<next_map) return;
-    if(city!=map_world && collection_extras.world!=city) collection_extras={};
-    map_marks.clear();map_world=city; next_map=now+3000;
+    Root world(Call("world.instance"));Require(world.Get()!=nullptr,"World is unavailable");
+    int city=Value<int>("world.id",world.Get());const auto now=GetTickCount64();
+    Require(!collect_next_scan.Pending() || city==collect_next_world,"The world changed during collection target scanning");
+    if(city!=map_world) {
+        if(collection_extras.world!=city) collection_extras={};
+        map_scan=MapScan{};map_marks.clear();map_world=city;next_map=0;
+    }
+    if(!map_scan.active && now<next_map) return;
     Root service(Call("world.service"));
-    auto* map=Ref(service.Get(),"map","Azur.Gameplay.World.Service.Map.MapService");
-    Require(map!=nullptr,"World map service is unavailable");
-    // Original 0x180132770 table and 0x1800099c0 category selection.
-    // Resolve enum constants from metadata so client enum values are not assumed.
+    auto* current=Ref(service.Get(),"map","Azur.Gameplay.World.Service.Map.MapService");
+    Require(current!=nullptr,"World map service is unavailable");
+    Require(!collect_next_scan.Pending() || collect_next_map.Get()==current,"The map changed during collection target scanning");
+    if(map_scan.active && map_scan.map.Get()!=current) {map_scan=MapScan{};map_marks.clear();}
+    if(!map_scan.active) {map_scan.map.Reset(current);map_scan.active=true;}
+    auto* map=map_scan.map.Get();auto& job=map_scan;
     const std::pair<const char*,int> types[]{
         {"ChestGold",1},{"ChestSilver",1},{"ChestIron",1},{"ChestWooden",1},{"Chest",1},
         {"PuzzleChestItem",1},{"ChestEnemies",1},{"Oculus",2},{"Wumi",2},{"GuideNavigator",2},
@@ -849,50 +871,58 @@ void RefreshMap() {
         {"AffixBoss",5},{"KiboArea",5},{"FixedEnemies",5},{"RandomEnemies",5},
         {"TransferPointSmall",6},{"TransferPointSecondary",6},{"STP",6},
         {"FishingPoint",7},{"WildBuffPoint",7},{"NestCoopPoint",7}};
-    auto* enum_class=api->FindClass(AZ,"EWorldObjectType");
-    Require(enum_class!=nullptr,"World object enum is unavailable");
-    std::set<int> seen;
-    std::vector<MapMark> found;
-    for(const auto& [name,group]:types) {
-        auto* field=api->FindField(enum_class,name,"Lens.Gameplay.Modules.Azur.EWorldObjectType",true);
-        Require(field!=nullptr,"World object enum member is unavailable: "+std::string(name));
-        int type{}; api->field_static_get_value(field,&type);
-        Root list(Call("map.ids",map,{&city,&type})); if(!list.Get()) continue;
-        auto* klass=api->object_get_class(list.Get());
-        auto count=Resolve(klass,"get_Count",{},"System.Int32");
-        auto item=Resolve(klass,"get_Item",{"System.Int32"},"System.Int32");
-        Require(count && item,"Map object list metadata is incompatible");
-        const int total=Value<int>(count,list.Get()); Require(total>=0 && total<=100000,"Map object count is invalid");
-        for(int i=0;i<total;++i) {
-            int id=Value<int>(item,list.Get(),{&i});
-            if(id<=0 || !seen.insert(id).second) continue;
-            const bool complete=Value<bool>("map.complete",map,{&id}),active=Value<bool>("map.active",map,{&id});
-            Root row(Call("map.row",nullptr,{&id,&city}));Vec3 position{};int spawner{};
-            if(row.Get() && Value<int>("map.rowId",row.Get())==id && Value<int>("map.city",row.Get())==city) {
-                position=Value<Vec3>("map.position",row.Get());
-                if(methods["map.spawner"]) spawner=Value<int>("map.spawner",row.Get());
-            }
-            else {
-                Root dynamic(Call("map.dynamic",map,{&id}));if(!dynamic.Get()) continue;
-                if(Read<int>(dynamic.Get(),"worldMapId","System.Int32")!=id || Read<int>(dynamic.Get(),"mapId","System.Int32")!=city) continue;
-                position=Read<Vec3>(dynamic.Get(),"pos","UnityEngine.Vector3");
-                spawner=Read<int>(dynamic.Get(),"spawnerId","System.Int32");
-            }
-            if(!std::isfinite(position.x) || !std::isfinite(position.y) || !std::isfinite(position.z)) continue;
-            found.push_back({position,group,MapObjectName(spawner,id,name),id,complete,active});
+    auto* enum_class=api->FindClass(AZ,"EWorldObjectType");Require(enum_class!=nullptr,"World object enum is unavailable");
+    FrameBudget budget(24,std::chrono::microseconds{750});
+    while(job.category<std::size(types) && budget.Take()) {
+        const auto& [name,group]=types[job.category];
+        if(!job.list.Get()) {
+            auto* field=api->FindField(enum_class,name,"Lens.Gameplay.Modules.Azur.EWorldObjectType",true);
+            Require(field!=nullptr,"World object enum member is unavailable: "+std::string(name));
+            int type{};api->field_static_get_value(field,&type);
+            job.list.Reset(Call("map.ids",map,{&city,&type}));
+            if(!job.list.Get()) {++job.category;continue;}
+            auto* klass=api->object_get_class(job.list.Get());
+            auto count=Resolve(klass,"get_Count",{},"System.Int32");
+            job.item=Resolve(klass,"get_Item",{"System.Int32"},"System.Int32");
+            Require(count && job.item,"Map object list metadata is incompatible");
+            job.total=Value<int>(count,job.list.Get());Require(job.total>=0 && job.total<=100000,"Map object count is invalid");job.index=0;
         }
+        if(job.index>=job.total) {job.list.Reset();++job.category;continue;}
+        int i=job.index++;
+        int id=Value<int>(job.item,job.list.Get(),{&i});
+        if(id<=0 || !job.seen.insert(id).second) continue;
+        const bool complete=Value<bool>("map.complete",map,{&id}),active=Value<bool>("map.active",map,{&id});
+        Root row(Call("map.row",nullptr,{&id,&city}));Vec3 position{};int spawner{};
+        if(row.Get() && Value<int>("map.rowId",row.Get())==id && Value<int>("map.city",row.Get())==city) {
+            position=Value<Vec3>("map.position",row.Get());
+            if(methods["map.spawner"]) spawner=Value<int>("map.spawner",row.Get());
+        } else {
+            Root dynamic(Call("map.dynamic",map,{&id}));if(!dynamic.Get()) continue;
+            if(Read<int>(dynamic.Get(),"worldMapId","System.Int32")!=id || Read<int>(dynamic.Get(),"mapId","System.Int32")!=city) continue;
+            position=Read<Vec3>(dynamic.Get(),"pos","UnityEngine.Vector3");spawner=Read<int>(dynamic.Get(),"spawnerId","System.Int32");
+        }
+        if(esp::Finite(position)) job.found.push_back({position,group,MapObjectName(spawner,id,name),id,complete,active});
     }
-    map_marks=std::move(found);
+    if(job.category<std::size(types)) return;
+    Require(Value<int>("world.id",world.Get())==city,"The world changed during ESP map scanning");
+    map_marks=std::move(job.found);map_scan=MapScan{};next_map=GetTickCount64()+3000;
 }
-void CollectMapEsp(Display& frame,ManagedObject* camera,const Player& player) {
-    RefreshMap(); const auto origin=Value<Vec3>("movement.position",player.movement);
+struct EspProjection {
+    ManagedObject* camera{};esp::Matrix4 view,projection;float width{},height{};bool native{};
+    Vec3 Project(Vec3 point) const {
+        if(native) return esp::ProjectPoint(point,view,projection,width,height);
+        return Value<Vec3>("camera.project",camera,{&point});
+    }
+};
+void CollectMapEsp(Display& frame,const EspProjection& projection,const Vec3& origin) {
+    if(!collect_next_scan.Pending()) RefreshMap();
     for(const auto& entry:map_marks) {
         if(entry.group!=6 && (entry.complete || !entry.active)) continue;
         if((entry.group<=2 && !esp_chests) || ((entry.group==3 || entry.group==4 || entry.group==7) && !esp_items) ||
             (entry.group==5 && !esp_monsters) || (entry.group==6 && !esp_teleport)) continue;
         auto position=entry.position; const float dx=position.x-origin.x,dy=position.y-origin.y,dz=position.z-origin.z;
         const float distance=std::sqrt(dx*dx+dy*dy+dz*dz); if(distance>esp_range) continue;
-        auto screen=Value<Vec3>("camera.project",camera,{&position});
+        auto screen=projection.Project(position);
         if(screen.z<=0 || screen.x<0 || screen.y<0 || screen.x>frame.width || screen.y>frame.height) continue;
         Mark mark{screen.x,screen.y,screen.y+16,entry.group==6?IM_COL32(150,170,255,255):IM_COL32(245,205,100,255),{}};
         if(esp_names) mark.label=entry.label;
@@ -900,12 +930,24 @@ void CollectMapEsp(Display& frame,ManagedObject* camera,const Player& player) {
         frame.marks.push_back(std::move(mark));if(frame.marks.size()>=768) break;
     }
 }
+struct NumericGetter { Method method{}; bool my_float{}; };
+std::map<void*,std::map<std::string,NumericGetter,std::less<>>> numeric_getters;
+std::map<void*,Method> flash_getters;
 float Numeric(ManagedObject* object,std::string_view getter) {
-    auto method=Resolve(api->object_get_class(object),getter,{},"System.Single");
-    if(method) return Value<float>(method,object);
-    method=Resolve(api->object_get_class(object),getter,{},"Lens.Gameplay.Modules.BigWorld.MyFloat");
-    Require(method!=nullptr,"Entity numeric property is unavailable: "+std::string(getter));
-    auto value=Value<MyFloat>(method,object); return Value<float>("number.float",nullptr,{&value});
+    auto* klass=api->object_get_class(object);
+    auto& getters=numeric_getters[klass];
+    auto found=getters.find(getter);
+    if(found==getters.end()) {
+        auto method=Resolve(klass,getter,{},"System.Single");
+        const bool my_float=!method;
+        if(my_float) method=Resolve(klass,getter,{},"Lens.Gameplay.Modules.BigWorld.MyFloat");
+        Require(method!=nullptr,"Entity numeric property is unavailable: "+std::string(getter));
+        found=getters.emplace(std::string(getter),NumericGetter{method,my_float}).first;
+    }
+    const auto& cached=found->second;
+    if(!cached.my_float) return Value<float>(cached.method,object);
+    auto value=Value<MyFloat>(cached.method,object);
+    return Value<float>("number.float",nullptr,{&value});
 }
 void AppendCollectionCreatures(std::vector<MapMark>& candidates) {
     Root list(Call("entities.monsters"));if(!list.Get()) return;
@@ -927,10 +969,8 @@ void AppendCollectionCreatures(std::vector<MapMark>& candidates) {
     }
 }
 std::string Lower(std::string value) {for(auto& c:value)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));return value;}
-std::string CollectNext() {
-    std::string refresh_error;
-    if(!game_snapshot::RefreshCollectionExtras(*api,refresh_error)) Fail(refresh_error.empty()?"Radar collection refresh failed":refresh_error);
-    next_map=0;RefreshMap();std::vector<MapMark> candidates=map_marks;
+std::string CollectNextFromMap() {
+    std::vector<MapMark> candidates=map_marks;
     if(!collect_group || collect_group==5) AppendCollectionCreatures(candidates);
     if(!collect_group || collect_group==5) MergeCollectionExtras(candidates,map_world);
     const auto player=PlayerNow();const auto origin=Value<Vec3>("movement.position",player.movement);
@@ -958,64 +998,199 @@ std::string CollectNext() {
     if(selected->extra_id) collect_visited[map_world].insert(selected->extra_id);
     return selected->label+" ("+std::to_string(selected->id)+")";
 }
-void CollectEsp(Display& frame,ManagedObject* camera,const Player& player,std::string_view list_key,unsigned color) {
-    Root list(Call(list_key)); if(!list.Get()) return;
-    auto* klass=api->object_get_class(list.Get());
-    auto count=Resolve(klass,"get_Count",{},"System.Int32");
-    auto item=Resolve(klass,"get_Item",{"System.Int32"},"Lens.Gameplay.Modules.BigWorld.EntityHandle");
-    Require(count && item,"Entity list shape is incompatible");
-    const auto origin=Value<Vec3>("movement.position",player.movement);
-    int size=Value<int>(count,list.Get()); Require(size>=0 && size<=100000,"Entity count is invalid");
-    for(int i=0;i<size && frame.marks.size()<512;++i) {
-        Root handle(Call(item,list.Get(),{&i}));
-        if(!handle.Get() || !Value<bool>("handle.valid",handle.Get())) continue;
-        auto* entity=Call("handle.entity",handle.Get()); if(!entity || entity==player.entity) continue;
-        auto* data=ReadEntityBaseData(*api,entity);if(!data) continue;
-        auto* transform=Call("data.transform",data); if(!transform) continue;
-        auto position=Value<Vec3>("relative.position",transform);
-        const float dx=position.x-origin.x,dy=position.y-origin.y,dz=position.z-origin.z;
-        const float distance=std::sqrt(dx*dx+dy*dy+dz*dz);
-        if(!std::isfinite(distance) || distance>esp_range) continue;
-        auto screen=Value<Vec3>("camera.project",camera,{&position});
-        if(screen.z<=0 || screen.x<0 || screen.y<0 || screen.x>frame.width || screen.y>frame.height) continue;
-        Mark mark{screen.x,screen.y,screen.y,color,{}};
-        if(esp_boxes && bounds_available) {
-            Vec3 low{},high{};
-            if(EntityBounds(data,transform,low,high)) {
-                mark.has_bounds=esp::ProjectBounds(low,high,[&](Vec3 point){return Value<Vec3>("camera.project",camera,{&point});},mark.bounds);
-                if(mark.has_bounds) mark.top=mark.bounds.top;
-            }
+std::string CollectNext() {
+    Require(!collect_next_scan.Pending(),"Collection target scan is already running");
+    Root world(Call("world.instance"));
+    Require(world.Get()!=nullptr,"World is unavailable");
+    const int city=Value<int>("world.id",world.Get());
+    Root service(Call("world.service"));
+    Root map(Ref(service.Get(),"map","Azur.Gameplay.World.Service.Map.MapService"));
+    Require(map.Get()!=nullptr,"World map service is unavailable");
+    std::string refresh_error;
+    if(!game_snapshot::RefreshCollectionExtras(*api,refresh_error)) Fail(refresh_error.empty()?"Radar collection refresh failed":refresh_error);
+    next_map=0;map_scan=MapScan{};
+    collect_next_map=std::move(map);collect_next_world=city;
+    Require(collect_next_scan.Start(),"Collection target scan is already running");
+    return "正在分帧扫描采集目标";
+}
+struct EspEntity {
+    Root handle,data,transform;
+    Vec3 position{},low{},high{};
+    std::string name,health,toughness;
+    bool shiny{},bounds{};
+    std::uint64_t generation{};
+    ULONGLONG visible_at{},details_at{};
+};
+struct EspSource {
+    Root list;Method item{},count{};int index{},total{};
+    std::uint64_t generation{};ULONGLONG next{};bool scanning{};
+};
+std::map<std::pair<int,int>,EspEntity> esp_entities;
+std::array<EspSource,2> esp_sources;
+FrameWorkCursor<std::pair<int,int>> esp_position_cursor,esp_detail_cursor;int esp_world{};
+void ClearEspEntities() {
+    esp_entities.clear();esp_sources={};esp_world=0;esp_position_cursor.Reset();esp_detail_cursor.Reset();
+    rendered_entities.clear();renderer_type.Reset();
+}
+void ClearEspSource(int source) {
+    esp_sources[source]=EspSource{};
+    std::erase_if(esp_entities,[&](const auto& entry){return entry.first.first==source;});
+    esp_position_cursor.Reset();esp_detail_cursor.Reset();
+}
+void RefreshEspSource(int source,const Player& player,const Vec3& origin,ULONGLONG now) {
+    auto& job=esp_sources[source];
+    if(!job.scanning) {
+        if(now<job.next) return;
+        job.list.Reset(Call(source==0?"entities.monsters":"entities.items"));
+        if(!job.list.Get()) {
+            std::erase_if(esp_entities,[&](const auto& entry){return entry.first.first==source;});
+            job.next=now+500;return;
         }
-        if(esp_names) {mark.label=api->String(Call("data.name",data));if(mark.label.empty()) mark.label=api->String(Call("relative.name",transform));}
-        if(esp_distance) { char text[40];std::snprintf(text,sizeof(text)," %.0f m",distance);mark.label+=text; }
-        if(list_key=="entities.monsters" && (esp_hp || esp_toughness || esp_shiny)) {
+        auto* klass=api->object_get_class(job.list.Get());
+        job.count=Resolve(klass,"get_Count",{},"System.Int32");
+        job.item=Resolve(klass,"get_Item",{"System.Int32"},"Lens.Gameplay.Modules.BigWorld.EntityHandle");
+        Require(job.count && job.item,"Entity list shape is incompatible");
+        job.total=Value<int>(job.count,job.list.Get());Require(job.total>=0 && job.total<=100000,"Entity count is invalid");
+        job.index=0;job.scanning=true;++job.generation;
+    }
+    const int size=Value<int>(job.count,job.list.Get());
+    Require(size>=0 && size<=100000,"Entity count is invalid");job.total=std::min(job.total,size);
+    FrameBudget budget(12,std::chrono::microseconds{500});
+    while(job.index<job.total && budget.Take()) {
+        int i=job.index++;
+        Root handle(Call(job.item,job.list.Get(),{&i}));
+        if(!handle.Get() || !Value<bool>("handle.valid",handle.Get())) continue;
+        auto* entity=Call("handle.entity",handle.Get());if(!entity || entity==player.entity) continue;
+        auto* data=ReadEntityBaseData(*api,entity);if(!data) continue;
+        auto* transform=Call("data.transform",data);if(!transform) continue;
+        const auto position=Value<Vec3>("relative.position",transform);
+        const float dx=position.x-origin.x,dy=position.y-origin.y,dz=position.z-origin.z;
+        const float range=esp_range+50.f;
+        if(!esp::Finite(position) || dx*dx+dy*dy+dz*dz>range*range) continue;
+        const int id=Value<int>("data.id",data);if(id<=0) continue;
+        auto& cached=esp_entities[{source,id}];
+        if(cached.data.Get()!=data || cached.transform.Get()!=transform) {
+            cached=EspEntity{};cached.handle.Reset(handle.Get());cached.data.Reset(data);cached.transform.Reset(transform);
+        }
+        cached.position=position;
+        cached.generation=job.generation;
+    }
+    if(job.index>=job.total) {
+        std::erase_if(esp_entities,[&](const auto& entry){return entry.first.first==source && entry.second.generation!=job.generation;});
+        job.list.Reset();job.scanning=false;job.next=now+500;
+    }
+}
+void RefreshEspDetails(ULONGLONG now) {
+    FrameBudget budget(4);
+    for(std::size_t visited=0;visited<esp_entities.size() && budget.Take();++visited) {
+        auto it=esp_detail_cursor.Next(esp_entities);
+        if(it==esp_entities.end()) break;
+        auto current=it;auto& cached=current->second;
+        if(!cached.visible_at || now-cached.visible_at>250 || now<cached.details_at) continue;
+        cached.details_at=now+150;
+        auto* data=cached.data.Get();auto* transform=cached.transform.Get();
+        if(!data || !transform) continue;
+        if(esp_names) {
+            cached.name=api->String(Call("data.name",data));
+            if(cached.name.empty()) cached.name=api->String(Call("relative.name",transform));
+        }
+        if(current->first.first==0 && (esp_hp || esp_toughness || esp_shiny)) {
             auto* alive=Ref(data,"<aliveProperty>k__BackingField","Lens.Gameplay.Modules.BigWorld.AliveProperty");
             if(alive) {
                 char text[80];
-                if(esp_hp) { std::snprintf(text,sizeof(text)," HP %.0f",Numeric(alive,"get_hp"));mark.label+=text; }
-                if(esp_toughness) { std::snprintf(text,sizeof(text)," W %.0f",Numeric(alive,"get_weaknessPoint"));mark.label+=text; }
+                if(esp_hp) {std::snprintf(text,sizeof(text)," HP %.0f",Numeric(alive,"get_hp"));cached.health=text;}
+                if(esp_toughness) {std::snprintf(text,sizeof(text)," W %.0f",Numeric(alive,"get_weaknessPoint"));cached.toughness=text;}
             }
             if(esp_shiny) {
-                auto flash=Resolve(api->object_get_class(data),"get_IsFlash",{},"System.Boolean");
-                if(flash && Value<bool>(flash,data)) { mark.label+=" *";mark.color=IM_COL32(255,210,70,255); }
+                auto& flash=flash_getters[api->object_get_class(data)];
+                if(!flash) flash=Resolve(api->object_get_class(data),"get_IsFlash",{},"System.Boolean");
+                cached.shiny=flash && Value<bool>(flash,data);
             }
         }
+        cached.bounds=false;
+        Vec3 low{},high{};
+        if(esp_boxes && bounds_available && EntityBounds(data,transform,low,high)) {
+            const auto p=Value<Vec3>("relative.position",transform);
+            cached.low={low.x-p.x,low.y-p.y,low.z-p.z};cached.high={high.x-p.x,high.y-p.y,high.z-p.z};cached.bounds=true;
+        }
+    }
+}
+void RefreshEspPositions() {
+    FrameBudget budget(128,std::chrono::microseconds{750});
+    for(std::size_t visited=0;visited<esp_entities.size() && budget.Take();++visited) {
+        auto it=esp_position_cursor.Next(esp_entities);
+        if(it==esp_entities.end()) break;
+        auto* handle=it->second.handle.Get();
+        auto* data=it->second.data.Get();
+        auto* transform=it->second.transform.Get();
+        if(!handle || !data || !transform || !Value<bool>("handle.valid",handle)) {
+            esp_entities.erase(it);
+            continue;
+        }
+        it->second.position=Value<Vec3>("relative.position",transform);
+    }
+}
+void CollectEsp(Display& frame,const EspProjection& projection,const Vec3& origin,ULONGLONG now) {
+    for(auto it=esp_entities.begin();it!=esp_entities.end() && frame.marks.size()<512;) {
+        const int source=it->first.first;
+        auto& cached=it->second;
+        if((it->first.first==0 && !esp_monsters) || (it->first.first==1 && !esp_items)) {++it;continue;}
+        ++it;
+        const auto position=cached.position;
+        const float dx=position.x-origin.x,dy=position.y-origin.y,dz=position.z-origin.z;
+        const float distance=std::sqrt(dx*dx+dy*dy+dz*dz);
+        if(!std::isfinite(distance) || distance>esp_range) continue;
+        auto screen=projection.Project(position);
+        if(!esp::Finite(screen) || screen.z<=0 || screen.x<0 || screen.y<0 || screen.x>frame.width || screen.y>frame.height) continue;
+        cached.visible_at=now;
+        const auto color=source==0?IM_COL32(255,105,105,255):IM_COL32(100,220,190,255);
+        Mark mark{screen.x,screen.y,screen.y,color,esp_names?cached.name:std::string{}};
+        if(source==0) {
+            if(esp_hp) mark.label+=cached.health;
+            if(esp_toughness) mark.label+=cached.toughness;
+            if(esp_shiny && cached.shiny) {mark.label+=" *";mark.color=IM_COL32(255,210,70,255);}
+        }
+        if(esp_boxes && cached.bounds) {
+            const Vec3 low{position.x+cached.low.x,position.y+cached.low.y,position.z+cached.low.z};
+            const Vec3 high{position.x+cached.high.x,position.y+cached.high.y,position.z+cached.high.z};
+            mark.has_bounds=esp::ProjectBounds(low,high,[&](Vec3 point){return projection.Project(point);},mark.bounds);
+            if(mark.has_bounds) mark.top=mark.bounds.top;
+        }
+        if(esp_distance) {char text[40];std::snprintf(text,sizeof(text)," %.0f m",distance);mark.label+=text;}
         frame.marks.push_back(std::move(mark));
     }
 }
 void ApplyEsp() {
-    Root camera(Call("camera.main")); Require(camera.Get()!=nullptr,"Main camera is unavailable");
-    auto player=PlayerNow(); Display frame;
+    Root camera(Call("camera.main"));Require(camera.Get()!=nullptr,"Main camera is unavailable");
+    Root world(Call("world.instance"));Require(world.Get()!=nullptr,"World is unavailable");
+    const int city=Value<int>("world.id",world.Get());
+    if(city!=esp_world) {ClearEspEntities();esp_world=city;}
+    auto player=PlayerNow();const auto origin=Value<Vec3>("movement.position",player.movement);
+    Display frame;frame.marks.reserve(256);
     frame.width=static_cast<float>(Value<int>("camera.width",camera.Get()));
     frame.height=static_cast<float>(Value<int>("camera.height",camera.Get()));
-    frame.lines=esp_lines; frame.boxes=esp_boxes;
-    if(esp_monsters) CollectEsp(frame,camera.Get(),player,"entities.monsters",IM_COL32(255,105,105,255));
-    if(esp_items) CollectEsp(frame,camera.Get(),player,"entities.items",IM_COL32(100,220,190,255));
-    if(esp_chests || esp_items || esp_teleport) CollectMapEsp(frame,camera.Get(),player);
+    frame.lines=esp_lines;frame.boxes=esp_boxes;
+    EspProjection projection;projection.camera=camera.Get();projection.width=frame.width;projection.height=frame.height;
+    if(methods["camera.view"] && methods["camera.projection"]) {
+        projection.view=Value<esp::Matrix4>("camera.view",camera.Get());
+        projection.projection=Value<esp::Matrix4>("camera.projection",camera.Get());
+        // Verify the fast path against the actual camera, including nonstandard viewports.
+        auto probe=origin;auto actual=Value<Vec3>("camera.project",camera.Get(),{&probe});
+        const auto projected=esp::ProjectPoint(probe,projection.view,projection.projection,frame.width,frame.height);
+        projection.native=esp::Finite(actual) && esp::Finite(projected) &&
+            std::fabs(actual.x-projected.x)<0.5f && std::fabs(actual.y-projected.y)<0.5f && std::fabs(actual.z-projected.z)<0.01f;
+    }
     const auto now=GetTickCount64();
+    if(esp_monsters) RefreshEspSource(0,player,origin,now);
+    if(esp_items) RefreshEspSource(1,player,origin,now);
+    RefreshEspPositions();
+    CollectEsp(frame,projection,origin,now);
+    if(esp_chests || esp_items || esp_teleport) CollectMapEsp(frame,projection,origin);
+    RefreshEspDetails(now);
     std::erase_if(rendered_entities,[&](const auto& entry){return now-entry.second.seen>2000 || !entry.second.owner.Get();});
     if(esp_boxes && bounds_available) RefreshRendererCaches(now);
-    std::scoped_lock lock(display_mutex); display=std::move(frame);
+    auto published=std::make_shared<const Display>(std::move(frame));
+    std::scoped_lock lock(display_mutex);display=std::move(published);
 }
 
 void PublishReason(std::string_view key,std::string error) { std::scoped_lock lock(display_mutex); reasons[std::string(key)]=std::move(error); }
@@ -1127,6 +1302,8 @@ void BindRuntimeMetadata() {
     Bind("bounds.min","UnityEngine","Bounds","get_min",{},"UnityEngine.Vector3");
     Bind("bounds.max","UnityEngine","Bounds","get_max",{},"UnityEngine.Vector3");
     Bind("camera.project","UnityEngine","Camera","WorldToScreenPoint",{"UnityEngine.Vector3"},"UnityEngine.Vector3");
+    Bind("camera.view","UnityEngine","Camera","get_worldToCameraMatrix",{},"UnityEngine.Matrix4x4");
+    Bind("camera.projection","UnityEngine","Camera","get_projectionMatrix",{},"UnityEngine.Matrix4x4");
     Bind("camera.width","UnityEngine","Camera","get_pixelWidth",{},"System.Int32");
     Bind("camera.height","UnityEngine","Camera","get_pixelHeight",{},"System.Int32");
     Bind("entities.monsters",BW,"EntityManager","GetAllMonsters",{},"@ref",true);
@@ -1228,10 +1405,10 @@ bool Set(std::string_view key,double value,std::string& error) {
         else if(key=="noFade") { if(on) EnableNoFade(); else prevent_fade=false; no_fade=on; }
         else if(key=="hideUi") { if(on) {try {ApplyUi();} catch(...) {RestoreUi();throw;}} else RestoreUi(); hide_ui=on; }
         else if(key=="customUid") { if(on) {try {EnableUid();if(!uid_on)ApplyUid();else RefreshUidLabels();} catch(...) {RestoreUid();throw;}} else RestoreUid(); uid_on=on; }
-        else if(key=="esp") { if(on) ApplyEsp(); else {rendered_entities.clear();renderer_type.Reset();std::scoped_lock lock(display_mutex);display={};} esp_on=on; }
+        else if(key=="esp") {if(!on) {ClearEspEntities();map_scan=MapScan{};std::scoped_lock lock(display_mutex);display.reset();} esp_on=on;}
         else if(key=="espRange") { Require(value>=1 && value<=500,"ESP range must be 1..500");esp_range=static_cast<float>(value); }
-        else if(key=="espMonsters") esp_monsters=on;
-        else if(key=="espItems") esp_items=on;
+        else if(key=="espMonsters") {esp_monsters=on;if(!on) ClearEspSource(0);}
+        else if(key=="espItems") {esp_items=on;if(!on) ClearEspSource(1);}
         else if(key=="espBox") esp_boxes=on;
         else if(key=="espDirection") esp_lines=on;
         else if(key=="espName") esp_names=on;
@@ -1299,13 +1476,16 @@ bool Action(std::string_view key,std::string& error) {
             char text[128]; std::snprintf(text,sizeof(text),"X %.3f  Y %.3f  Z %.3f",position.x,position.y,position.z);
             output=text;
         } else if(key=="collectNext") output=CollectNext();
+        else if(key=="collectCancel") {
+            if(collect_next_scan.Pending()) CancelCollectNext();
+        }
         else if(key=="collectReset") {collect_visited[map_world].clear();next_map=0;}
         else Fail("Unknown movement action: "+std::string(key));
     });
     if(success) error=std::move(output); return success;
 }
-void Tick() {
-    if(!initialized || !api->IsGameThread()) return;
+bool Tick(std::string& action_output) {
+    if(!initialized || !api->IsGameThread()) return false;
     if(GetTickCount64()>=next_metadata_retry) {
         next_metadata_retry=GetTickCount64()+1000;
         if(std::any_of(methods.begin(),methods.end(),[](const auto& item){return !item.second;})) {
@@ -1316,6 +1496,18 @@ void Tick() {
     float dt=last_tick.QuadPart?static_cast<float>(double(now.QuadPart-last_tick.QuadPart)/frequency.QuadPart):0.f;
     last_tick=now; if(dt<0 || dt>0.1f) dt=0.016f;
     std::string error;
+    bool action_completed{};
+    if(collect_next_scan.Pending()) {
+        if(!Guard("collectNext",error,[]{RefreshMap();})) {
+            CancelCollectNext();
+            action_output=error;
+            action_completed=true;
+        } else if(collect_next_scan.Finish(map_scan.active)) {
+            if(!Guard("collectNext",error,[&]{action_output=CollectNextFromMap();})) action_output=error;
+            collect_next_map.Reset();collect_next_world=0;
+            action_completed=true;
+        }
+    }
     if(flying) Guard("freeMove",error,[&]{ FlightTick(PlayerNow(),dt); });
     if(speed_on) Guard("moveSpeed",error,[&]{
         auto p=PlayerNow(); auto* alive=Ref(p.data,"<aliveProperty>k__BackingField","Lens.Gameplay.Modules.BigWorld.AliveProperty");
@@ -1330,10 +1522,10 @@ void Tick() {
         if(hide_ui) Guard("hideUi",error,[]{ApplyUi();});
     }
     if(uid_on && time>=next_uid) { next_uid=time+1000;Guard("customUid",error,[]{RefreshUidLabels();}); }
-    if(esp_on && time>=next_esp) {
-        next_esp=time+33;
+    if(esp_on) {
         if(!Guard("esp",error,[]{ApplyEsp();})) {std::scoped_lock lock(display_mutex);display={};}
     }
+    return action_completed;
 }
 bool Stop(std::string& error) {
     SetMenuInputBlocked(false);
@@ -1347,11 +1539,11 @@ bool Stop(std::string& error) {
         Require(callbacks.load()==0,"Movement callbacks are draining; stop must be retried before unload");
         for(auto* hook:{&fov_hook,&dodge_hook,&mount_stamina_hook,&pet_stamina_hook,&fade3_hook,&fade4_hook,&uid_tmp_hook,&uid_internal_hook,&uid_ui_hook,
             &uid_tmp_enable_hook,&uid_tmp_ui_enable_hook,&uid_ui_enable_hook}) if(!hook->Remove(error)) Fail(error);
-        methods.clear();
+        methods.clear();numeric_getters.clear();flash_getters.clear();
         {std::scoped_lock lock(display_mutex);display={};capabilities.clear();reasons.clear();}
-        map_marks.clear();map_world=0;next_map=0;collect_visited.clear();collection_extras={};collect_keyword.clear();collect_group=0;collect_available=true;
+        ClearEspEntities();CancelCollectNext();map_marks.clear();map_world=0;collect_visited.clear();collection_extras={};collect_keyword.clear();collect_group=0;collect_available=true;
         rendered_entities.clear();renderer_type.Reset();bounds_available=false;
-        last_tick={};frequency={};next_visual=next_uid=next_esp=next_metadata_retry=0;pet_max_stamina=0;
+        last_tick={};frequency={};next_visual=next_uid=next_metadata_retry=0;pet_max_stamina=0;
         flight_speed=10;move_multiplier=2;fov_value=90;esp_range=150;game_speed=1.5f;fps_target=120;fps_unlimited=false;
         esp_monsters=esp_items=esp_boxes=esp_names=esp_distance=true;
         esp_lines=esp_hp=esp_toughness=esp_shiny=esp_chests=esp_teleport=false;
@@ -1400,17 +1592,20 @@ void SetMenuInputBlocked(bool blocked) noexcept {
 void Draw() {
     if(!ImGui::GetCurrentContext()) return;
     input_captured=ImGui::GetIO().WantCaptureKeyboard || ImGui::GetIO().WantTextInput;
-    std::scoped_lock lock(display_mutex);
+    std::shared_ptr<const Display> current;
+    {std::scoped_lock lock(display_mutex);current=display;}
+    if(!current) return;
+    const auto& frame=*current;
     auto* draw=ImGui::GetBackgroundDrawList();
     const auto size=ImGui::GetIO().DisplaySize;
-    if(display.width<=0 || display.height<=0) return;
-    for(const auto& mark:display.marks) {
-        ImVec2 foot{mark.x*size.x/display.width, size.y-mark.y*size.y/display.height};
-        ImVec2 top{foot.x,size.y-mark.top*size.y/display.height};
-        if(display.lines) draw->AddLine({size.x*0.5f,size.y},foot,mark.color);
-        if(display.boxes && mark.has_bounds) draw->AddRect(
-            {mark.bounds.left*size.x/display.width,size.y-mark.bounds.top*size.y/display.height},
-            {mark.bounds.right*size.x/display.width,size.y-mark.bounds.bottom*size.y/display.height},mark.color);
+    if(frame.width<=0 || frame.height<=0) return;
+    for(const auto& mark:frame.marks) {
+        ImVec2 foot{mark.x*size.x/frame.width, size.y-mark.y*size.y/frame.height};
+        ImVec2 top{foot.x,size.y-mark.top*size.y/frame.height};
+        if(frame.lines) draw->AddLine({size.x*0.5f,size.y},foot,mark.color);
+        if(frame.boxes && mark.has_bounds) draw->AddRect(
+            {mark.bounds.left*size.x/frame.width,size.y-mark.bounds.top*size.y/frame.height},
+            {mark.bounds.right*size.x/frame.width,size.y-mark.bounds.bottom*size.y/frame.height},mark.color);
         if(!mark.label.empty()) draw->AddText({top.x+4,top.y},mark.color,mark.label.c_str());
     }
 }

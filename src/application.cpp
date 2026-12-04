@@ -1,5 +1,6 @@
 #include "kibo/application.hpp"
 #include "kibo/features/battle.hpp"
+#include "kibo/features/catch.hpp"
 #include "kibo/features/movement.hpp"
 #include "kibo/features/story.hpp"
 #include "kibo/features/world.hpp"
@@ -142,6 +143,9 @@ struct Application::Impl {
                  {"default", false}, {"backend", "app"}, {"key", "storyFocus"}, {"gate", "none"}},
             Json{{"id", "app.uiScale"}, {"group", "General"}, {"label", "UI scale"}, {"kind", "number"},
                  {"default", 1.0}, {"min", 0.8}, {"max", 1.5}, {"backend", "app"}, {"key", "uiScale"}, {"gate", "none"}},
+            // 菜单窗口占屏幕可用区域的比例：1.0 为铺满，0.8 是默认的留边尺寸，内容等比缩放。
+            Json{{"id", "app.uiFill"}, {"group", "General"}, {"label", "Window size"}, {"kind", "number"},
+                 {"default", 0.8}, {"min", 0.3}, {"max", 1.0}, {"backend", "app"}, {"key", "uiFill"}, {"gate", "none"}},
             Json{{"id", "app.menu"}, {"group", "General"}, {"label", "Menu key"}, {"kind", "action"},
                  {"backend", "app"}, {"key", "menu"}, {"gate", "none"}, {"bindingOnly", true}}
         });
@@ -155,7 +159,7 @@ struct Application::Impl {
             if (feature.at("kind") == "toggle" || feature.at("kind") == "action") {
                 const auto prefix = "hotkey." + id;
                 const auto key = feature.value("key", "");
-                desired.emplace(prefix + ".vk", key == "mapTeleport" ? 84.0 : (key == "menu" ? 45.0 : 0.0));
+                desired.emplace(prefix + ".vk", key == "mapTeleport" ? 84.0 : (key == "menu" ? static_cast<double>(hotkeys::default_menu_key) : 0.0));
                 desired.emplace(prefix + ".mod", 0.0);
                 desired.emplace(prefix + ".hold", false);
                 hotkey_states.emplace(id, hotkeys::State{});
@@ -192,6 +196,8 @@ struct Application::Impl {
     std::vector<Schedule> schedules;
     std::mutex mutex;
     SettingValues desired;
+    SettingValues frame_selected, frame_effective;
+    std::uint64_t selected_revision{}, effective_revision{}, availability_revision{1}, cached_availability_revision{};
     SettingValues applied_values;
     std::map<std::string, FeatureState, std::less<>> states;
     std::map<std::string, hotkeys::State, std::less<>> hotkey_states;
@@ -217,8 +223,8 @@ struct Application::Impl {
     bool game_thread_bound{};
     std::atomic_bool gameplay_active{};
     bool gameplay_observed{};
-    std::array<bool, 5> native_backend_ready{};
-    std::array<std::string, 5> native_binding_errors;
+    std::array<bool, 6> native_backend_ready{};
+    std::array<std::string, 6> native_binding_errors;
     bool selections_loaded{};
     bool stop_selections_captured{};
     std::string metadata_error, lua_binding_error, lua_readiness_error, hook_coverage_error, menu_input_error;
@@ -227,6 +233,9 @@ struct Application::Impl {
     bool world_stopped{};
     bool story_stopped{};
     bool pickup_stopped{};
+    bool catch_stopped{};
+    std::uint64_t catch_targets_revision{};
+    int input_guard_stuck{};
     bool lua_bound{};
     bool lua_initialized{};
     bool lua_modules_initialized{};
@@ -246,6 +255,7 @@ struct Application::Impl {
     int ui_page{};
     std::atomic_int ui_data_page{};
     int ui_teleport_page{};
+    int ui_catalog_id{};
     ImVec2 ui_last_window_size{};
     std::array<double, 3> ui_position{};
     bool ui_position_valid{};
@@ -297,7 +307,10 @@ struct Application::Impl {
             if (state.available) {
                 const auto backend = feature.at("backend").get<std::string>();
                 const auto key = feature.at("key").get<std::string>();
-                if (backend != "app" && !gameplay_active.load(std::memory_order_acquire)) {
+                // 捕捉相关设置在登录页也允许修改：否则自动捕捉开着时进世界会立刻触发，
+                // 而玩家在此之前关不掉它。
+                const bool editableOutsideGameplay = backend == "catch";
+                if (backend != "app" && !gameplay_active.load(std::memory_order_acquire) && !editableOutsideGameplay) {
                     state.available = false; state.reason = "等待进入游戏世界";
                 }
                 else if (backend == "app") { state.available = true; state.reason.clear(); }
@@ -306,6 +319,11 @@ struct Application::Impl {
                 else if (backend == "battle") { state.available = battle::Available(key); state.reason = battle::Reason(key); }
                 else if (backend == "movement") { state.available = movement::Available(key); state.reason = movement::Reason(key); }
                 else if (backend == "world") { state.available = world::Available(key); state.reason = world::Reason(key); }
+                else if (backend == "catch") {
+                    // 未进入大世界时也要能改捕捉设置（否则自动捕捉开着时无法在登录页关掉）。
+                    if (!gameplay_active.load(std::memory_order_acquire)) { state.available = true; state.reason.clear(); }
+                    else { state.available = capture::Available(key); state.reason = capture::Reason(key); }
+                }
                 else if (backend == "lua") {
                     const auto* module = FindModule(feature.value("module", ""));
                     if (module && module->spec.value("initialize", true)) {
@@ -334,6 +352,7 @@ struct Application::Impl {
         for (auto& [id, current] : observed) {
             auto& published = states.at(id);
             if (published.available != current.available) {
+                ++availability_revision;
                 if (current.available) applied_values.erase(id);
                 applied_revision = 0;
             }
@@ -408,6 +427,7 @@ struct Application::Impl {
         initialize(2, "world", [&](std::string& detail) { return world::Initialize(api, lua, detail); });
         initialize(3, "story", [&](std::string& detail) { return story::Initialize(api, lua, detail); });
         initialize(4, "pickup", [&](std::string& detail) { return pickup::Initialize(api, lua, detail); });
+        initialize(5, "catch", [&](std::string& detail) { return capture::Initialize(api, lua, detail); });
         if (native_backend_ready[2] && !selections_loaded) {
             std::string selections;
             {
@@ -549,6 +569,7 @@ struct Application::Impl {
         if (backend == "battle") return battle::Action(key, error);
         if (backend == "movement") return movement::Action(key, error);
         if (backend == "world") return world::Action(key, error);
+        if (backend == "catch") return capture::Action(key, error);
         error = "Unknown native action backend";
         return false;
     }
@@ -690,6 +711,10 @@ struct Application::Impl {
                 if (const auto* text = std::get_if<std::string>(&value)) applied = movement::SetText(key, *text, error);
                 else applied = movement::Set(key, Number(value), error);
             } else if (backend == "world") applied = world::Set(key, Number(value), error);
+            else if (backend == "catch") {
+                if (const auto* text = std::get_if<std::string>(&value)) applied = capture::SetText(key, *text, error);
+                else applied = capture::Set(key, Number(value), error);
+            }
             if (!applied) { apply_pending = true; SetOutput(id, error); }
             else {
                 applied_values[id] = value;
@@ -971,6 +996,14 @@ struct Application::Impl {
             const auto action = command.value("action", "");
             std::string error, result;
             try {
+                if (type == "petCatalog" && action == "lookup") {
+                    const auto id = command.value("id", 0);
+                    int count{};
+                    if (game_snapshot::ReadPetCatalog(lua, id, count, error))
+                        result = "奇波 " + std::to_string(id) + " · 已捕捉 " + std::to_string(count) + " 次";
+                    UiCommandResult(type, error, result);
+                    continue;
+                }
                 if (type == "teleportPoints" && action != "teleport") {
                     auto request = command;
                     if (action == "save") {
@@ -1028,6 +1061,8 @@ struct Application::Impl {
                         if (target == list.items.end()) error = "解密目标已不在当前地图列表中";
                         else if (world_map::GroundTeleport(target->x, target->y, target->z, true, 200, error)) result = "已提交传送";
                     } else if (world_puzzle::ActionForUnit(action, command.at("id").get<int>(), error)) result = "已提交";
+                } else if (type == "catch") {
+                    if (capture::UiCommand(action, command.value("name", std::string()), error)) result = "已更新捕捉目标";
                 } else error = "Unknown UI action";
             } catch (const std::exception& exception) { error = exception.what(); }
             UiCommandResult(type, error, result);
@@ -1062,6 +1097,14 @@ struct Application::Impl {
         }
     }
     void CaptureUi() {
+        // 捕捉目标由界面维护；这里把后端的多选列表写回配置，独立于菜单可见性。
+        if (capture::TargetsRevision() != catch_targets_revision) {
+            catch_targets_revision = capture::TargetsRevision();
+            const auto targets = capture::TargetsText();
+            std::lock_guard lock(mutex);
+            auto& stored = desired.at("catch.targets");
+            if (std::get<std::string>(stored) != targets) { stored = targets; ++revision; }
+        }
         if (renderer && !renderer->MenuVisible()) return;
         const int page=ui_data_page.load(std::memory_order_acquire);
         const bool all=!renderer;
@@ -1069,7 +1112,13 @@ struct Application::Impl {
         std::string error;
         const bool valid = native_backend_ready[1] &&
             movement::GetPosition(position[0], position[1], position[2], error);
-        auto snapshot = all||page==6||page==7 ? game_snapshot::Capture(api,lua,all||page==6) : Json::object();
+        auto snapshot = all||page==7||page==8 ? game_snapshot::Capture(api,lua,all||page==7) : Json::object();
+        bool preview_map = all;
+        if (page == 7) {
+            std::lock_guard lock(mutex);
+            preview_map = ui_teleport_page == 0;
+        }
+        if (preview_map) snapshot["mapCursor"] = game_snapshot::ReadMapCursor(api);
         const auto* aura = FindModule("aura");
         snapshot["aura"] = Json{{"active", aura_wanted}, {"countsKnown", aura_counts_known || (aura && aura->available)},
             {"kills", aura_kills}, {"protected", aura_protected}, {"moduleReady", aura && aura->available}};
@@ -1080,7 +1129,7 @@ struct Application::Impl {
             {"tutorialKnown", story_state.tutorial_known}, {"tutorial", story_state.tutorial}, {"guide", story_state.guide},
             {"guidePending", story_state.guide_pending}, {"tutorialClosed", story_state.tutorial_closed},
             {"guideSkipped", story_state.guide_skipped}, {"error", story_state.error}};
-        if(all||page==6||page==7){
+        if(all||page==7||page==8){
         const auto puzzles = world_puzzle::ReadSnapshot();
         int current_world{};
         std::string world_error;
@@ -1094,9 +1143,13 @@ struct Application::Impl {
             {"blocked", puzzles.blocked}, {"pendingId", puzzles.pending_id}, {"items", std::move(items)}, {"error", puzzles.error},
             {"worldId", world_known ? Json(current_world) : Json()}};
         }
-        if(all||page==8)snapshot["home"] = Json::parse(world::Snapshot());
+        if(all||page==6){
+            auto catch_snapshot = Json::parse(capture::SnapshotJson(), nullptr, false);
+            if (!catch_snapshot.is_discarded() && catch_snapshot.is_object()) snapshot["catch"] = std::move(catch_snapshot);
+        }
+        if(all||page==9)snapshot["home"] = Json::parse(world::Snapshot());
         if(all||page==4)snapshot["heroes"] = Json::parse(world::HeroSnapshot());
-        if(all||page==3||page==8){
+        if(all||page==3||page==9){
         const auto wardrobe = world_wardrobe::ReadSnapshot();
         const auto dorm = world_dorm::ReadSnapshot();
         snapshot["wardrobe"] = Json{{"ready", wardrobe.available}, {"active", wardrobe.active}, {"countsKnown", wardrobe.counts_known},
@@ -1150,7 +1203,8 @@ struct Application::Impl {
             restore(world_stopped, world::Stop);
             restore(story_stopped, story::Stop);
             restore(pickup_stopped, pickup::Stop);
-            complete = complete && battle_stopped && movement_stopped && world_stopped && story_stopped && pickup_stopped;
+            restore(catch_stopped, capture::Stop);
+            complete = complete && battle_stopped && movement_stopped && world_stopped && story_stopped && pickup_stopped && catch_stopped;
         }
         for (auto iterator = modules.rbegin(); iterator != modules.rend(); ++iterator) {
             auto& module = *iterator;
@@ -1285,25 +1339,50 @@ void Application::OnGameFrame() {
         // Win32 still owns/routes the title-screen menu. Only an active world
         // needs the managed player/camera input hooks; closed mode also restores
         // any hooks' saved state when a previously active world exits.
-        if (menu_input::Tick(state.api, gameplay_active && menu_owns_input, menu_input_error))
+        // End 键完整复位：关捕捉、取消在途传送、还原输入、隐藏菜单
+    if (menu_input::ConsumeFullReset()) {
+        std::string ignored;
+        capture::Set("enabled", 0.0, ignored);
+        capture::Stop(ignored);
+        world_map::CancelTransfer(ignored);
+        if (state.renderer) state.renderer->SetMenuVisible(false);
+        state.last_error = "紧急复位：已关闭捕捉、取消传送并还原输入";
+    }
+    if (menu_input::Tick(state.api, gameplay_active && menu_owns_input, menu_input_error))
             state.ClearInitializationError(state.menu_input_error);
         else state.InitializationError(state.menu_input_error,
             "Menu input guard: " + (menu_input_error.empty() ? std::string("Bindings are not ready") : menu_input_error));
-        if (!gameplay_active) { state.PollHotkeys(); return; }
+        // 看门狗：菜单已隐藏但输入仍被占用超过 1 秒，强制拆掉钩子，避免把玩家锁死。
+        if (!menu_owns_input && menu_input::Blocked()) {
+            if (++state.input_guard_stuck > 60) {
+                state.input_guard_stuck = 0;
+                std::string release_error;
+                if (!menu_input::Stop(release_error)) state.Error(release_error.empty() ? "Menu input watchdog could not release" : release_error);
+                else state.Error("Menu input watchdog released a stuck input block");
+            }
+        } else state.input_guard_stuck = 0;
+        if (!gameplay_active) {
+            state.PollHotkeys();
+            capture::AutoEnter();
+            return;
+        }
         if (!metadata_advanced) state.api.AdvanceMetadata();
         state.InitializeGame(now);
         state.InitializeLua(now);
         if (state.stop_requested.load(std::memory_order_acquire)) { state.StopGame(now); return; }
         state.PollHotkeys();
-        SettingValues values;
         std::vector<std::string> actions;
         std::vector<std::string> retries;
         std::vector<Json> commands;
-        std::uint64_t revision;
+        std::uint64_t revision, availability_revision;
         {
             std::lock_guard lock(state.mutex);
-            values = state.desired;
             revision = state.intent_revision;
+            availability_revision = state.availability_revision;
+            if (revision != state.selected_revision) {
+                state.frame_selected = state.desired;
+                state.selected_revision = revision;
+            }
             actions.swap(state.actions);
             retries.swap(state.retry_requests);
             commands.swap(state.ui_commands);
@@ -1311,17 +1390,23 @@ void Application::OnGameFrame() {
         for (const auto& retry : retries)
             for (auto& schedule : state.schedules)
                 if (schedule.spec.at("id") == retry) { state.ResetSchedule(schedule); state.applied_revision = 0; }
-        state.UpdateModuleGates(values);
-        state.UpdateFocusScope(values);
-        state.UpdateNativeActionGates(values);
-        const bool aura_wanted = std::get<bool>(values.at("aura.enabled"));
+        const auto& selected = state.frame_selected;
+        state.UpdateModuleGates(selected);
+        state.UpdateFocusScope(selected);
+        state.UpdateNativeActionGates(selected);
+        const bool aura_wanted = std::get<bool>(selected.at("aura.enabled"));
         if (aura_wanted && !state.aura_wanted) {
             state.aura_kills = 0;
             state.aura_protected = 0;
             state.aura_counts_known = false;
         }
         state.aura_wanted = aura_wanted;
-        values = state.EffectiveValues(values);
+        if (revision != state.effective_revision || availability_revision != state.cached_availability_revision) {
+            state.frame_effective = state.EffectiveValues(selected);
+            state.effective_revision = revision;
+            state.cached_availability_revision = availability_revision;
+        }
+        const auto& values = state.frame_effective;
         if (revision != state.applied_revision || (state.apply_pending && now >= state.next_apply_attempt)) {
             state.next_apply_attempt = now + 1000;
             state.Apply(values);
@@ -1329,11 +1414,15 @@ void Application::OnGameFrame() {
         }
         for (const auto& action : actions) state.Action(action, values);
         state.ProcessUiCommands(commands, values);
+        game_snapshot::Tick(state.api);
         battle::Tick();
-        movement::Tick();
+        std::string movement_action_output;
+        if (movement::Tick(movement_action_output))
+            state.SetOutput("movement.collectNext", std::move(movement_action_output));
         world::Tick();
         story::Tick();
         pickup::Tick();
+        capture::Tick();
         state.TickLua(values, now);
         if (now >= state.next_capability_refresh) {
             std::string coverage_error;

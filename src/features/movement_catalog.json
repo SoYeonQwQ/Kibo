@@ -22,6 +22,7 @@
       "default": false,
       "backend": "movement",
       "key": "collectNext",
+      "stopAction": "collectCancel",
       "available": true,
       "gate": "focus",
       "reason": ""

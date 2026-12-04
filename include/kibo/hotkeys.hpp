@@ -5,6 +5,8 @@
 #include <string>
 
 namespace kibo::hotkeys {
+inline constexpr std::uint32_t default_menu_key = VK_PRIOR;
+
 // Original format: hotkey.<name>=<vk>,<mod>,<hold> (RVA 0xA70D0).
 // Modifiers are an exact mask: Ctrl=1, Shift=2, Alt=4 (RVA 0xA15A0).
 struct Binding {

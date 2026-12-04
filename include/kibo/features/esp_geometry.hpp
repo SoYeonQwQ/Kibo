@@ -6,6 +6,20 @@
 namespace kibo::esp {
 struct Vec3 { float x{}, y{}, z{}; };
 struct Rect { float left{}, bottom{}, right{}, top{}; };
+// Unity Matrix4x4 stores columns consecutively.
+struct Matrix4 { float v[16]{}; };
+inline Vec3 ProjectPoint(Vec3 p,const Matrix4& view,const Matrix4& projection,float width,float height) {
+    const auto& a=view.v;const auto& b=projection.v;
+    const float x=a[0]*p.x+a[4]*p.y+a[8]*p.z+a[12];
+    const float y=a[1]*p.x+a[5]*p.y+a[9]*p.z+a[13];
+    const float z=a[2]*p.x+a[6]*p.y+a[10]*p.z+a[14];
+    const float w=a[3]*p.x+a[7]*p.y+a[11]*p.z+a[15];
+    const float cx=b[0]*x+b[4]*y+b[8]*z+b[12]*w;
+    const float cy=b[1]*x+b[5]*y+b[9]*z+b[13]*w;
+    const float cw=b[3]*x+b[7]*y+b[11]*z+b[15]*w;
+    if (!std::isfinite(cw) || std::fabs(cw)<0.000001f) return {0,0,-1};
+    return {(cx/cw+1.f)*width*0.5f,(cy/cw+1.f)*height*0.5f,-z};
+}
 inline bool Finite(Vec3 value) {
     return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
 }

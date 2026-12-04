@@ -33,6 +33,12 @@ jobs:
           cmake @arguments
       - name: Build
         run: cmake --build --preset windows-relwithdebinfo
+      - name: Native regression tests
+        shell: pwsh
+        run: |
+          cmake --build .build/windows-vs2022 --config RelWithDebInfo --target kibo_frame_work_test kibo_launcher_configuration_test --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ctest --test-dir .build/windows-vs2022 -C RelWithDebInfo --output-on-failure
       - name: Stage complete runtime
         if: github.ref_type != 'tag'
         shell: pwsh

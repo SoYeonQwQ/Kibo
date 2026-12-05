@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-set(KIBO_RELEASE_VERSION "1.2.4" CACHE STRING "Release version used to configure Kibo")
+set(KIBO_RELEASE_VERSION "1.2.5" CACHE STRING "Release version used to configure Kibo")
 include(cmake/kibo_version.cmake)
 kibo_resolve_version("${KIBO_RELEASE_VERSION}" KIBO_PROJECT_VERSION KIBO_VERSION_STRING)
 project(Kibo VERSION "${KIBO_PROJECT_VERSION}" LANGUAGES C CXX)

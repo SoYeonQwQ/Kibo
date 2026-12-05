@@ -1,7 +1,9 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include "kibo/log.hpp"
 
 namespace kibo { class Il2cpp; class LuaBridge; }
 namespace kibo::capture {
@@ -9,6 +11,8 @@ namespace kibo::capture {
 // 游戏侧逻辑在 src/lua/catch.lua（__kibo_catch）；这里只负责状态机、贴地传送与 UI 快照。
 // 全部接口都在 Unity 游戏线程调用，与其余功能后端一致。
 bool Initialize(Il2cpp& api, LuaBridge& lua, std::string& error);
+void SetStorageDirectory(const std::filesystem::path& root);
+void SetLogSink(LogSink sink);
 bool Set(std::string_view key, double value, std::string& error);
 bool SetText(std::string_view key, std::string_view value, std::string& error);
 bool Action(std::string_view key, std::string& error);

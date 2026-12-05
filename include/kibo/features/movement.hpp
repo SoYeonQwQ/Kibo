@@ -19,6 +19,12 @@ bool Available(std::string_view key);
 std::string Reason(std::string_view key);
 // Read on the Game thread; no managed calls, false before the first map scan.
 bool CollectionVisited(int world_id, int id) noexcept;
+// True when the last collectNext target is gone or marked complete.
+bool CollectionTargetCleared();
+// Dedicated mining requests preserve the user's collection filters; -1 failed, 0 scanning, 1 teleported.
+bool CollectNextMine(std::string& error);
+int MineCollectionStatus(std::string& error);
+void CancelMineCollection();
 bool MarkCollectionVisited(int world_id, int id) noexcept;
 struct CollectionExtra {
     int id{};

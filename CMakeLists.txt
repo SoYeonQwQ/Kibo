@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-set(KIBO_RELEASE_VERSION "1.0.0" CACHE STRING "Release version used to configure Kibo")
+set(KIBO_RELEASE_VERSION "1.2.4" CACHE STRING "Release version used to configure Kibo")
 include(cmake/kibo_version.cmake)
 kibo_resolve_version("${KIBO_RELEASE_VERSION}" KIBO_PROJECT_VERSION KIBO_VERSION_STRING)
 project(Kibo VERSION "${KIBO_PROJECT_VERSION}" LANGUAGES C CXX)
@@ -59,6 +59,25 @@ add_custom_command(OUTPUT "${KIBO_EMBEDDED_FEATURES}"
     DEPENDS ${KIBO_FEATURE_CATALOGS} cmake/EmbedFeatures.cmake cmake/EmbedBytes.cmake VERBATIM)
 add_custom_target(kibo_resources DEPENDS "${KIBO_EMBEDDED_ICON}" "${KIBO_EMBEDDED_LUA}" "${KIBO_EMBEDDED_FEATURES}")
 add_dependencies(kibo_branding kibo_resources)
+add_library(kibo_collection_ui STATIC src/menu_collection.cpp)
+target_include_directories(kibo_collection_ui PUBLIC include)
+target_link_libraries(kibo_collection_ui PUBLIC kibo_imgui nlohmann_json::nlohmann_json)
+target_compile_definitions(kibo_collection_ui PRIVATE NOMINMAX)
+if(MSVC)
+    target_compile_options(kibo_collection_ui PRIVATE /utf-8 /EHsc /Zc:threadSafeInit-)
+endif()
+
+add_executable(kibo_ui_preview WIN32 EXCLUDE_FROM_ALL tools/ui_preview/main.cpp)
+set_target_properties(kibo_ui_preview PROPERTIES OUTPUT_NAME KiboUiPreview)
+target_compile_definitions(kibo_ui_preview PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+target_compile_options(kibo_ui_preview PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+target_link_libraries(kibo_ui_preview PRIVATE kibo_collection_ui d3d11 dxgi user32)
+add_custom_command(TARGET kibo_ui_preview POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/launcher/assets/fonts/NotoSansCJKsc-Regular.ttf"
+        "$<TARGET_FILE_DIR:kibo_ui_preview>/NotoSansCJKsc-Regular.ttf"
+    VERBATIM)
+
 add_library(kibo_payload SHARED
     src/compat/bootstrap.cpp src/compat/manual_map_exception.cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/product.rc"
     launcher/src/repository/artifact_crypto.cpp
@@ -71,7 +90,7 @@ add_library(kibo_payload SHARED
 target_include_directories(kibo_payload PRIVATE include launcher/include "${CMAKE_CURRENT_BINARY_DIR}/generated")
 target_compile_definitions(kibo_payload PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE
     IMGUI_IMPL_WIN32_DISABLE_GAMEPAD KIBO_VERSION_STRING="${KIBO_VERSION_STRING}")
-target_link_libraries(kibo_payload PRIVATE kibo_branding kibo_imgui minhook nlohmann_json::nlohmann_json
+target_link_libraries(kibo_payload PRIVATE kibo_branding kibo_collection_ui minhook
     d3d11 dxgi dxguid user32 gdi32 imm32 winhttp bcrypt shell32)
 set_target_properties(kibo_payload PROPERTIES OUTPUT_NAME "Kibo.Core" PREFIX "")
 if(MSVC)
@@ -94,6 +113,15 @@ endforeach()
 add_dependencies(kibo_payload kibo_profiles kibo_resources)
 include(cmake/Launcher.cmake)
 if(BUILD_TESTING)
+    add_executable(kibo_capture_state_test EXCLUDE_FROM_ALL tests/capture_state_test.cpp)
+    target_include_directories(kibo_capture_state_test PRIVATE include launcher/include)
+    target_compile_definitions(kibo_capture_state_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_compile_options(kibo_capture_state_test PRIVATE /utf-8 /EHsc)
+    target_link_libraries(kibo_capture_state_test PRIVATE nlohmann_json::nlohmann_json)
+    add_test(NAME kibo_capture_state_test COMMAND kibo_capture_state_test)
+    add_executable(kibo_appearance_unlock_policy_test EXCLUDE_FROM_ALL tests/appearance_unlock_policy_test.cpp)
+    target_include_directories(kibo_appearance_unlock_policy_test PRIVATE include)
+    add_test(NAME kibo_appearance_unlock_policy_test COMMAND kibo_appearance_unlock_policy_test)
     add_executable(kibo_frame_work_test EXCLUDE_FROM_ALL tests/frame_work_test.cpp)
     target_include_directories(kibo_frame_work_test PRIVATE include)
     add_test(NAME kibo_frame_work_test COMMAND kibo_frame_work_test)
@@ -126,4 +154,27 @@ install(FILES "${minhook_SOURCE_DIR}/LICENSE.txt" DESTINATION Kibo/third_party/l
 install(FILES "${nlohmann_json_SOURCE_DIR}/LICENSE.MIT" DESTINATION Kibo/third_party/licenses RENAME nlohmann-json-LICENSE.MIT COMPONENT GameRuntime)
 if(MSVC)
     install(FILES "$<TARGET_PDB_FILE:kibo_payload>" DESTINATION symbols COMPONENT Symbols)
+endif()
+install(DIRECTORY tools/release_bot tools/craft_bot DESTINATION Kibo/tools COMPONENT GameRuntime
+    PATTERN "__pycache__" EXCLUDE)
+find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
+set(KIBO_AUTOMATION_BUILD "${CMAKE_CURRENT_BINARY_DIR}/automation")
+file(GLOB_RECURSE KIBO_AUTOMATION_SOURCES CONFIGURE_DEPENDS
+    tools/release_bot/*.py tools/release_bot/templates/*.png
+    tools/craft_bot/*.py tools/craft_bot/templates/*.png)
+add_custom_command(OUTPUT "${KIBO_AUTOMATION_BUILD}/ready.stamp"
+    COMMAND powershell -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/build_automation.ps1"
+        -Python "${Python3_EXECUTABLE}" -BuildDirectory "${KIBO_AUTOMATION_BUILD}"
+    DEPENDS ${KIBO_AUTOMATION_SOURCES} tools/build_automation.ps1 tools/kibo_automation.py tools/automation_requirements.txt
+    VERBATIM)
+add_custom_target(kibo_automation ALL DEPENDS "${KIBO_AUTOMATION_BUILD}/ready.stamp")
+add_dependencies(kibo_payload kibo_automation)
+install(DIRECTORY "${KIBO_AUTOMATION_BUILD}/dist/KiboAutomation/" DESTINATION Kibo/tools/automation COMPONENT GameRuntime)
+if(BUILD_TESTING)
+    add_executable(kibo_automation_process_test EXCLUDE_FROM_ALL tests/automation_process_test.cpp)
+    target_include_directories(kibo_automation_process_test PRIVATE include)
+    target_compile_definitions(kibo_automation_process_test PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_compile_options(kibo_automation_process_test PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+    add_test(NAME kibo_automation_process_test COMMAND kibo_automation_process_test)
+    add_test(NAME kibo_automation_bots_test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/automation_bots_test.py")
 endif()

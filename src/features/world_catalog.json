@@ -109,7 +109,7 @@
     {
       "id": "world.unlockHeroSkins",
       "group": "外观",
-      "label": "角色本地皮肤",
+      "label": "角色本地皮肤（含主角）",
       "kind": "toggle",
       "default": false,
       "min": 0,

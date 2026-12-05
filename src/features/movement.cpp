@@ -700,6 +700,10 @@ bool esp_hp{},esp_toughness{},esp_shiny{};
 bool esp_chests{},esp_teleport{};
 struct MapMark { Vec3 position; int group{}; std::string label; int id{}; bool complete{},active{true}; int extra_id{}; };
 std::vector<MapMark> map_marks; int map_world{}; ULONGLONG next_map{};
+int collect_target_id{};
+int collect_target_world{}, mine_collection_status{};
+bool collect_next_mine{};
+std::string mine_collection_error;
 FrameWorkRequest collect_next_scan;
 Root collect_next_map;
 int collect_next_world{};
@@ -891,7 +895,8 @@ void RefreshMap() {
         int i=job.index++;
         int id=Value<int>(job.item,job.list.Get(),{&i});
         if(id<=0 || !job.seen.insert(id).second) continue;
-        const bool complete=Value<bool>("map.complete",map,{&id}),active=Value<bool>("map.active",map,{&id});
+        const bool active=Value<bool>("map.active",map,{&id});
+        const bool complete=group!=6 && Value<bool>("map.complete",map,{&id});
         Root row(Call("map.row",nullptr,{&id,&city}));Vec3 position{};int spawner{};
         if(row.Get() && Value<int>("map.rowId",row.Get())==id && Value<int>("map.city",row.Get())==city) {
             position=Value<Vec3>("map.position",row.Get());
@@ -970,14 +975,27 @@ void AppendCollectionCreatures(std::vector<MapMark>& candidates) {
 }
 std::string Lower(std::string value) {for(auto& c:value)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));return value;}
 std::string CollectNextFromMap() {
+    const int group=collect_next_mine?3:collect_group;
+    const bool available=collect_next_mine||collect_available;
     std::vector<MapMark> candidates=map_marks;
-    if(!collect_group || collect_group==5) AppendCollectionCreatures(candidates);
-    if(!collect_group || collect_group==5) MergeCollectionExtras(candidates,map_world);
+    if(!group || group==5) AppendCollectionCreatures(candidates);
+    if(!group || group==5) MergeCollectionExtras(candidates,map_world);
+    const auto transfer_unlocks=!group || group==6 ?
+        game_snapshot::ReadTransferUnlocks(*api,map_world) : std::map<int,bool>{};
     const auto player=PlayerNow();const auto origin=Value<Vec3>("movement.position",player.movement);
     const auto needle=Lower(collect_keyword);const MapMark* selected{};float nearest=std::numeric_limits<float>::infinity();
     for(const auto& entry:candidates) {
-        if(collect_visited[map_world].contains(entry.id) || (collect_group && entry.group!=collect_group) || (collect_available && (entry.complete || !entry.active))) continue;
-        if(!needle.empty() && Lower(entry.label).find(needle)==std::string::npos && std::to_string(entry.id).find(needle)==std::string::npos) continue;
+        if(collect_visited[map_world].contains(entry.id) || (group && entry.group!=group)) continue;
+        if(entry.group==6) {
+            const auto unlock=transfer_unlocks.find(entry.id);
+            if(unlock==transfer_unlocks.end() || (collect_available && (unlock->second || !entry.active))) continue;
+        } else if(available && (entry.complete || !entry.active)) continue;
+        if(collect_next_mine) {
+            bool mineral=false;
+            for(const auto word:{"矿","鉱","鉄","採掘","石","铜","銅"})
+                if(entry.label.find(word)!=std::string::npos) {mineral=true;break;}
+            if(!mineral) continue;
+        } else if(!needle.empty() && Lower(entry.label).find(needle)==std::string::npos && std::to_string(entry.id).find(needle)==std::string::npos) continue;
         const float x=entry.position.x-origin.x,y=entry.position.y-origin.y,z=entry.position.z-origin.z;
         const float distance=x*x+y*y+z*z;
         if(std::isfinite(distance) && distance<nearest) {nearest=distance;selected=&entry;}
@@ -994,6 +1012,8 @@ std::string CollectNextFromMap() {
         target={static_cast<float>(x),static_cast<float>(y),static_cast<float>(z)};
     }
     if(!world_map::GroundTeleport(target.x,target.y,target.z,true,200,error)) Fail(error);
+    collect_target_id = selected->id;
+    collect_target_world = map_world;
     collect_visited[map_world].insert(selected->id);
     if(selected->extra_id) collect_visited[map_world].insert(selected->extra_id);
     return selected->label+" ("+std::to_string(selected->id)+")";
@@ -1028,9 +1048,15 @@ struct EspSource {
 std::map<std::pair<int,int>,EspEntity> esp_entities;
 std::array<EspSource,2> esp_sources;
 FrameWorkCursor<std::pair<int,int>> esp_position_cursor,esp_detail_cursor;int esp_world{};
+ManagedObject* esp_projection_camera{};
+float esp_projection_width{},esp_projection_height{};
+ULONGLONG esp_projection_next_check{};
+bool esp_projection_native{};
 void ClearEspEntities() {
     esp_entities.clear();esp_sources={};esp_world=0;esp_position_cursor.Reset();esp_detail_cursor.Reset();
     rendered_entities.clear();renderer_type.Reset();
+    esp_projection_camera=nullptr;esp_projection_width=esp_projection_height=0;
+    esp_projection_next_check=0;esp_projection_native=false;
 }
 void ClearEspSource(int source) {
     esp_sources[source]=EspSource{};
@@ -1166,6 +1192,7 @@ void ApplyEsp() {
     const int city=Value<int>("world.id",world.Get());
     if(city!=esp_world) {ClearEspEntities();esp_world=city;}
     auto player=PlayerNow();const auto origin=Value<Vec3>("movement.position",player.movement);
+    const auto now=GetTickCount64();
     Display frame;frame.marks.reserve(256);
     frame.width=static_cast<float>(Value<int>("camera.width",camera.Get()));
     frame.height=static_cast<float>(Value<int>("camera.height",camera.Get()));
@@ -1174,13 +1201,20 @@ void ApplyEsp() {
     if(methods["camera.view"] && methods["camera.projection"]) {
         projection.view=Value<esp::Matrix4>("camera.view",camera.Get());
         projection.projection=Value<esp::Matrix4>("camera.projection",camera.Get());
-        // Verify the fast path against the actual camera, including nonstandard viewports.
-        auto probe=origin;auto actual=Value<Vec3>("camera.project",camera.Get(),{&probe});
-        const auto projected=esp::ProjectPoint(probe,projection.view,projection.projection,frame.width,frame.height);
-        projection.native=esp::Finite(actual) && esp::Finite(projected) &&
-            std::fabs(actual.x-projected.x)<0.5f && std::fabs(actual.y-projected.y)<0.5f && std::fabs(actual.z-projected.z)<0.01f;
+        if(esp_projection_camera!=camera.Get() || esp_projection_width!=frame.width ||
+            esp_projection_height!=frame.height || now>=esp_projection_next_check) {
+            // Recheck periodically so the native projection path stays correct after camera changes.
+            auto probe=origin;auto actual=Value<Vec3>("camera.project",camera.Get(),{&probe});
+            const auto projected=esp::ProjectPoint(probe,projection.view,projection.projection,frame.width,frame.height);
+            esp_projection_native=esp::Finite(actual) && esp::Finite(projected) &&
+                std::fabs(actual.x-projected.x)<0.5f && std::fabs(actual.y-projected.y)<0.5f && std::fabs(actual.z-projected.z)<0.01f;
+            esp_projection_camera=camera.Get();esp_projection_width=frame.width;esp_projection_height=frame.height;
+            esp_projection_next_check=now+1000;
+        }
+        projection.native=esp_projection_native;
+    } else {
+        esp_projection_native=false;
     }
-    const auto now=GetTickCount64();
     if(esp_monsters) RefreshEspSource(0,player,origin,now);
     if(esp_items) RefreshEspSource(1,player,origin,now);
     RefreshEspPositions();
@@ -1355,6 +1389,39 @@ void BindRuntimeMetadata() {
 }
 }
 
+bool CollectionTargetCleared() {
+    Game();
+    if (collect_next_scan.Pending()) return false;
+    if (!collect_target_id) return true;
+    Root world(Call("world.instance"));
+    if(!world.Get() || Value<int>("world.id",world.Get())!=collect_target_world) return true;
+    Root service(Call("world.service"));
+    Root map(Ref(service.Get(),"map","Azur.Gameplay.World.Service.Map.MapService"));
+    Require(map.Get()!=nullptr,"World map service is unavailable");
+    return Value<bool>("map.complete",map.Get(),{&collect_target_id}) ||
+        !Value<bool>("map.active",map.Get(),{&collect_target_id});
+}
+
+bool CollectNextMine(std::string& error) {
+    return Guard("collectNext",error,[]{
+        Game();
+        Require(!collect_next_scan.Pending(),"Collection target scan is already running");
+        CollectNext();
+        collect_next_mine=true;
+        mine_collection_status=0;mine_collection_error.clear();
+    });
+}
+
+int MineCollectionStatus(std::string& error) {
+    Game();error=mine_collection_error;return mine_collection_status;
+}
+
+void CancelMineCollection() {
+    Game();
+    if(collect_next_mine) CancelCollectNext();
+    collect_next_mine=false;mine_collection_status=0;mine_collection_error.clear();
+}
+
 bool Initialize(Il2cpp& context,std::string& error) {
     if(initialized && api!=&context) {error="Stop movement before replacing its IL2CPP runtime";return false;}
     api=&context;
@@ -1499,11 +1566,14 @@ bool Tick(std::string& action_output) {
     bool action_completed{};
     if(collect_next_scan.Pending()) {
         if(!Guard("collectNext",error,[]{RefreshMap();})) {
+            if(collect_next_mine) {mine_collection_status=-1;mine_collection_error=error;collect_next_mine=false;}
             CancelCollectNext();
             action_output=error;
             action_completed=true;
         } else if(collect_next_scan.Finish(map_scan.active)) {
-            if(!Guard("collectNext",error,[&]{action_output=CollectNextFromMap();})) action_output=error;
+            const bool success=Guard("collectNext",error,[&]{action_output=CollectNextFromMap();});
+            if(!success) action_output=error;
+            if(collect_next_mine) {mine_collection_status=success?1:-1;mine_collection_error=error;collect_next_mine=false;}
             collect_next_map.Reset();collect_next_world=0;
             action_completed=true;
         }
@@ -1553,6 +1623,7 @@ bool Stop(std::string& error) {
         original_fov=nullptr;original_dodge=nullptr;original_mount_stamina=original_pet_stamina=nullptr;
         original_fade3=nullptr;original_fade4=nullptr;original_uid_tmp=original_uid_internal=original_uid_ui=nullptr;
         original_uid_tmp_enable=original_uid_tmp_ui_enable=original_uid_ui_enable=nullptr;
+        collect_next_mine=false;mine_collection_status=0;mine_collection_error.clear();
         initialized=false;api=nullptr;
     });
 }

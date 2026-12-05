@@ -19,6 +19,7 @@
 #include "kibo/skin_records.hpp"
 #include "kibo/teleport_points.hpp"
 #include "kibo/menu.hpp"
+#include "kibo/menu_collection.hpp"
 #include "kibo/product.hpp"
 #include "kibo/menu_input_guard.hpp"
 #include "kibo/telemetry.hpp"
@@ -135,6 +136,7 @@ struct Application::Impl {
     };
 
     explicit Impl(const std::filesystem::path& root) : runtime_root(root), settings_path(root / L"kibo-settings.json"), teleport_points(root) {
+        capture::SetStorageDirectory(root);
         const auto document = Json::parse(catalog::json);
         auto specifications = Json::array({
             Json{{"id", "app.master"}, {"group", "General"}, {"label", "Master switch"}, {"kind", "toggle"},
@@ -159,7 +161,7 @@ struct Application::Impl {
             if (feature.at("kind") == "toggle" || feature.at("kind") == "action") {
                 const auto prefix = "hotkey." + id;
                 const auto key = feature.value("key", "");
-                desired.emplace(prefix + ".vk", key == "mapTeleport" ? 84.0 : (key == "menu" ? static_cast<double>(hotkeys::default_menu_key) : 0.0));
+                desired.emplace(prefix + ".vk", key == "mapTeleport" ? 84.0 : (key == "menu" ? static_cast<double>(hotkeys::default_menu_key) : (key == "recordSpot" ? 118.0 : (key == "recordWaitPoint" ? 117.0 : 0.0))));
                 desired.emplace(prefix + ".mod", 0.0);
                 desired.emplace(prefix + ".hold", false);
                 hotkey_states.emplace(id, hotkeys::State{});
@@ -171,6 +173,7 @@ struct Application::Impl {
         desired.emplace("ui.width", 650.0);
         desired.emplace("ui.height", 620.0);
         desired.emplace("ui.extensions", false);
+        desired.emplace("ui.collectionOnlyRare", false);
         for (const auto& module : document.value("modules", Json::array())) modules.push_back({module});
         for (const auto& schedule : document.value("schedules", Json::array())) schedules.push_back({schedule});
     }
@@ -182,6 +185,7 @@ struct Application::Impl {
     std::string skin_records_snapshot;
     std::uint64_t skin_records_revision{}, saved_skin_records_revision{};
     std::string skin_capture_error, skin_import_error, skin_write_error;
+    std::string wardrobe_snapshot_error;
     ULONGLONG next_skin_records_save{};
     TeleportPoints teleport_points;
     std::vector<Json> point_file_requests;
@@ -256,6 +260,8 @@ struct Application::Impl {
     std::atomic_int ui_data_page{};
     int ui_teleport_page{};
     int ui_catalog_id{};
+    int ui_overview_scene{};
+    menu::CollectionDetailSelection ui_collection_detail;
     ImVec2 ui_last_window_size{};
     std::array<double, 3> ui_position{};
     bool ui_position_valid{};
@@ -478,6 +484,7 @@ struct Application::Impl {
             return;
         }
         ClearInitializationError(lua_readiness_error);
+        game_snapshot::BindLuaBridge(api, lua);
         if (lua_modules_initialized) {
             return;
         }
@@ -528,9 +535,23 @@ struct Application::Impl {
     }
     void PollHotkeys() {
         const auto frame = hotkeys::ReadFrame();
+        static bool end_was_down = false;
+        const bool end_down = (GetAsyncKeyState(VK_END) & 0x8000) != 0;
+        const bool panic = end_down && !end_was_down && frame.active;
+        if (panic) {
+            std::string panic_error;
+            capture::Set("enabled", 0.0, panic_error);
+            world_map::CancelTransfer(panic_error);
+            if (renderer) renderer->SetMenuVisible(false);
+        }
+        end_was_down = end_down;
         const bool menu_owns_input = renderer && renderer->MenuOwnsInput();
         const bool input_allowed = !menu_owns_input && !text_input_active.load(std::memory_order_acquire) && !hotkeys::Capturing();
         std::lock_guard lock(mutex);
+        if (panic) {
+            desired.at("catch.enabled") = false;
+            ++intent_revision;
+        }
         for (const auto& feature : features) {
             const auto kind = feature.at("kind").get<std::string>();
             if (kind != "toggle" && kind != "action") continue;
@@ -715,7 +736,12 @@ struct Application::Impl {
                 if (const auto* text = std::get_if<std::string>(&value)) applied = capture::SetText(key, *text, error);
                 else applied = capture::Set(key, Number(value), error);
             }
-            if (!applied) { apply_pending = true; SetOutput(id, error); }
+            if (!applied) {
+                apply_pending = true;
+                if (backend == "world" && (key == "unlockWardrobe" || key == "unlockHeroSkins"))
+                    Error(id + " | " + error);
+                SetOutput(id, error);
+            }
             else {
                 applied_values[id] = value;
                 SetOutput(id, {});
@@ -1034,6 +1060,15 @@ struct Application::Impl {
                             result = "坐标点属于其他地图；已按原版仅应用坐标，未切换地图";
                         if (!movement::Teleport(point.x, point.y, point.z, error)) result.clear();
                     }
+                } else if (type == "collection" && action == "selectOverviewMap") {
+                    game_snapshot::SelectExplorationMap(command.at("sceneId").get<int>());
+                    next_selection_capture = 0;
+                } else if (type == "collection" && action == "selectOverviewMetric") {
+                    game_snapshot::SelectExplorationMetric(command.at("metric").get<int>());
+                    next_selection_capture = 0;
+                } else if (type == "collection" && action == "refreshExploration") {
+                    game_snapshot::RefreshExplorationSnapshot();
+                    next_selection_capture = 0;
                 } else if (type == "collection" && action == "refresh") {
                     ResetModuleSchedules("utilities");
                     WakeModuleSchedules("utilities");
@@ -1151,6 +1186,8 @@ struct Application::Impl {
         if(all||page==4)snapshot["heroes"] = Json::parse(world::HeroSnapshot());
         if(all||page==3||page==9){
         const auto wardrobe = world_wardrobe::ReadSnapshot();
+        if (!wardrobe.error.empty()) InitializationError(wardrobe_snapshot_error, "wardrobe | " + wardrobe.error);
+        else ClearInitializationError(wardrobe_snapshot_error);
         const auto dorm = world_dorm::ReadSnapshot();
         snapshot["wardrobe"] = Json{{"ready", wardrobe.available}, {"active", wardrobe.active}, {"countsKnown", wardrobe.counts_known},
             {"selectionCount", wardrobe.selection_count}, {"clothingCount", wardrobe.clothing_count},
@@ -1343,7 +1380,11 @@ void Application::OnGameFrame() {
     if (menu_input::ConsumeFullReset()) {
         std::string ignored;
         capture::Set("enabled", 0.0, ignored);
-        capture::Stop(ignored);
+        {
+            std::lock_guard lock(state.mutex);
+            state.desired.at("catch.enabled") = false;
+            ++state.intent_revision;
+        }
         world_map::CancelTransfer(ignored);
         if (state.renderer) state.renderer->SetMenuVisible(false);
         state.last_error = "紧急复位：已关闭捕捉、取消传送并还原输入";
@@ -1492,13 +1533,19 @@ std::string Application::DetectedClientRegion() const {
     if (id.starts_with("jp")) return "jp";
     return "unknown";
 }
-void Application::SetLogSink(LogSink sink) noexcept { impl_->log = sink; }
+void Application::SetLogSink(LogSink sink) noexcept { impl_->log = sink; capture::SetLogSink(sink); }
 void Application::SetStopHandler(void (*handler)(void*), void* context) {
     std::lock_guard lock(impl_->mutex);
     impl_->stop_handler = handler;
     impl_->stop_context = context;
 }
-void Application::SetRenderer(RenderBridge* renderer) noexcept { impl_->renderer = renderer; }
+static RenderBridge* g_automation_renderer{};
+
+void Application::SetRenderer(RenderBridge* renderer) noexcept { impl_->renderer = renderer; g_automation_renderer = renderer; }
+
+void CloseMenuForAutomation() noexcept {
+    if (g_automation_renderer) g_automation_renderer->SetMenuVisible(false);
+}
 void Application::SetTelemetry(TelemetryClient* telemetry) noexcept { impl_->telemetry = telemetry; }
 void Application::ObserveTelemetryFeature(std::string_view feature_id) noexcept {
     if (impl_->telemetry) impl_->telemetry->ObserveFeature(feature_id);

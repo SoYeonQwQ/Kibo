@@ -1,32 +1,52 @@
 #include "kibo/features/catch.hpp"
+#include "kibo/automation_process.hpp"
 #include "kibo/menu_input_guard.hpp"
 #include "kibo/features/movement.hpp"
 #include "kibo/features/world_map.hpp"
 #include "kibo/game_snapshot.hpp"
 #include "kibo/il2cpp.hpp"
 #include "kibo/lua_bridge.hpp"
+#include "kibo/logger.hpp"
+#include <ctime>
+#include <deque>
+#include <filesystem>
+#include <fstream>
 #include <nlohmann/json.hpp>
+#include <windows.h>
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
+namespace kibo { void CloseMenuForAutomation() noexcept; }
+
 namespace kibo::capture {
 namespace {
 using Json = nlohmann::json;
+LogSink g_log{};
 
 constexpr ULONGLONG kTickInterval = 200;      // 状态机节拍
 constexpr ULONGLONG kGotoTimeout = 9000;      // 一次贴地传送的等待上限
 constexpr double kArriveRadius = 6.0;   // 与 Lua 侧 ARRIVE_RADIUS 一致，避免落在 6~8m 又补跳一次
 constexpr std::size_t kMaxTargets = 40;
 constexpr std::size_t kMaxNameBytes = 64;
+
+std::wstring Widen(std::string_view text) {
+    if (text.empty()) return {};
+    const int size = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0);
+    if (size <= 0) return {};
+    std::wstring result(static_cast<std::size_t>(size), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(), size);
+    return result;
+}
 
 struct State {
     Il2cpp* api{};
@@ -38,6 +58,7 @@ struct State {
 
     bool enabled{};
     int mode{};                    // 0 = 附近，1 = 指定奇波全图
+    int selected_mode{};           // UI 里最后选中的模式，开启自动捕捉时恢复
     double radius{35.0};
     int dex_limit{5};   // 固定 5：图鉴未满模式下每物种最多抓 5 只
     int wait_seconds{12};
@@ -51,7 +72,11 @@ struct State {
     bool require_catchable{false};   // 提交前用 CanMonsterBeCatch 预检
     bool mute_toasts{true};          // 屏蔽全部游戏提示弹窗
     bool kill_others{false};         // 指定全图：秒杀非目标/图鉴满/非特殊个体
-    bool kill_skip_unfilled{true};   // 秒杀只清图鉴已满的
+    bool kill_skip_unfilled{true};
+    bool skip_special{false};     // 特殊个体只记录，不抓不杀
+    int special_mask{0};          // 位掩码：1异色 2闪光 3闪光异色 4星彩 5闪光星彩（0=全部）
+    int kill_hits{3};             // 每次 tick 的秒杀命中次数
+    double kill_radius{20.0};     // 批量秒杀半径
     bool auto_enter{false};          // 登录页自动进入游戏
     bool point_once{true};           // 到达点位即标记已访问
     bool skip_boss{true};            // BOSS 一律不抓
@@ -60,9 +85,74 @@ struct State {
     bool kill_dex_full{false};       // 秒杀图鉴已满的奇物
     std::string balls_allowed;  // 允许使用的星结卡 ID（逗号分隔，空 = 全部）
 
+    // ---- 名单模式 ----
+    std::filesystem::path storage_path;
+    Json waits;                      // {"version":1,"worlds":{"<worldId>":{"x":..,"y":..,"z":..}}}
+    bool waits_loaded{};
+    int wait_world{};
+    std::filesystem::path points_path;
+    Json points;                     // {"version":1,"worlds":{"<worldId>":{"spawns":[...]}}}
+    bool points_loaded{};
+    bool points_checked{};
+    int spot_world{};
+    double spot_radius{30.0};
+    double spot_stagger{0.5};
+    int spot_attempts{10};
+    bool spot_batch{true};
+    bool resume_timer{true};       // 关闭自动捕捉后再开：true=延续计时，false=清空重开
+    bool auto_release{false};        // 仓库满时自动调用外部放生脚本
+    std::string release_command;     // 外部命令，{result} 替换为结果文件路径
+    bool auto_craft{false};
+    bool kill_on_full{false};
+    double spot_kill_radius{25.0};
+    int spot_settle_seconds{10};
+    bool record_special_only{false};
+    int spot_kill_hits{3};
+    bool group_kill{false};
+    double map_radius{35.0};
+    bool idle_mine{false};
+    int idle_mine_return{10};
+    bool mining_active{false};
+    bool mining_waiting{false};
+    bool mining_scanning{false};
+    ULONGLONG mining_timeout{};
+    ULONGLONG mining_check_at{};
+    bool mine_scanned{false};
+    bool mine_exhausted{false};
+    ULONGLONG next_mine_at{};
+    bool last_spot_valid{false};
+    int last_spot_world{};
+    double last_spot_x{}, last_spot_y{}, last_spot_z{};
+    int map_wait{12};
+    double dex_radius{35.0};
+    int dex_wait{12};
+    int release_threshold{550};
+    int craft_threshold{200};
+    std::string craft_command;
+    std::string release_talents{"t1,t2"};
+    int task_kind{};                 // 0 = 放生，1 = 制作
+    bool releasing{};
+    bool task_retry{};
+    ULONGLONG task_retry_at{};
+    ULONGLONG task_retry_since{};
+    ULONGLONG task_clock_start{};
+    std::string task_command;
+    ULONGLONG release_started{};
+    AutomationProcess task_process;
+    ULONGLONG task_poll_at{};
+    int respawn_seconds{600};        // 一轮完成后等刷新的秒数（从到达第一个目标算起）
+    bool verify_capture{true};       // 抓到后确认是否真的进了图鉴/实体消失
+    ULONGLONG wait_until{};
+    ULONGLONG wait_reported{~0ull};
+    std::string wait_note;
+
     std::vector<std::string> targets;
     std::string targets_text;
+    bool targets_loaded{};
     std::uint64_t targets_revision{};
+    // The script keeps its own log for the panel; new lines are mirrored into kibo.log so a run can
+    // be read afterwards without asking the player to copy anything.
+    std::deque<std::string> forwarded_log;
     // 来自既有全图扫描（game_snapshot）的奇波点位，作为传送目标队列。
     std::string points_text;
     std::string sent_targets, sent_points;
@@ -122,6 +212,18 @@ std::string Trim(std::string_view text) {
     return std::string(text.substr(begin, end - begin));
 }
 
+std::vector<std::string> Split(std::string_view text, char separator) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+        const auto position = text.find(separator, start);
+        if (position == std::string_view::npos) { parts.emplace_back(text.substr(start)); break; }
+        parts.emplace_back(text.substr(start, position - start));
+        start = position + 1;
+    }
+    return parts;
+}
+
 std::string Quote(std::string_view value) {
     std::string out{"\""};
     for (const unsigned char byte : value) {
@@ -144,6 +246,58 @@ void RefreshTargetsText() {
         text += name;
     }
     self.targets_text = std::move(text);
+}
+
+void PushTargetsToLua();
+
+std::filesystem::path TargetsPath() {
+    auto& self = S();
+    if (self.storage_path.empty()) return {};
+    return self.storage_path.parent_path() / L"catch-targets.json";
+}
+
+void SaveTargetsFile() {
+    const auto path = TargetsPath();
+    if (path.empty()) return;
+    Json document{{"targets", Json::array()}};
+    for (const auto& name : S().targets) document["targets"].push_back(name);
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    if (!stream) return;
+    const auto text = document.dump(2);
+    stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+void LoadTargetsFile() {
+    auto& self = S();
+    self.targets_loaded = true;
+    const auto path = TargetsPath();
+    if (path.empty() || !std::filesystem::exists(path)) return;
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) return;
+    try {
+        Json document;
+        stream >> document;
+        if (!document.contains("targets") || !document["targets"].is_array()) return;
+        self.targets.clear();
+        for (const auto& item : document["targets"]) {
+            if (!item.is_string()) continue;
+            auto name = item.get<std::string>();
+            if (name.size() > kMaxNameBytes) name.resize(kMaxNameBytes);
+            if (!name.empty() && self.targets.size() < kMaxTargets) self.targets.push_back(std::move(name));
+        }
+        RefreshTargetsText();
+        PushTargetsToLua();
+    } catch (...) {
+    }
+}
+
+bool Evaluate(std::string_view source, std::string& result);
+
+void PushTargetsToLua() {
+    auto& self = S();
+    if (!self.bound) return;
+    std::string ignored;
+    Evaluate("return __kibo_capture.setTargets(" + Quote(self.targets_text) + ")", ignored);
 }
 
 bool Evaluate(std::string_view source, std::string& result) {
@@ -188,11 +342,9 @@ void RememberError(std::string text) {
 
 // 供 Apply/Set 使用：任何没见过的 key 都拒绝，避免菜单与后端静默错位。
 bool Known(std::string_view key) {
-    static constexpr std::array<std::string_view, 26> keys{
-        "enabled", "nearMode", "mapMode", "dexMode", "radius", "dexLimit",
-        "waitSeconds", "weakenBoss", "hpPercent", "allowUnknown", "targets", "ball",
-        "tpDelay", "capDelay", "skipAir", "balls", "autoEnter", "skipBoss", "pointOnce", "killNonSpecial", "killDexFull", "mapUnfilled", "requireCatchable", "muteToasts", "killOthers", "killSkipUnfilled"};
-    return std::find(keys.begin(), keys.end(), key) != keys.end();
+    static constexpr std::string_view keys[]{
+        "enabled", "nearMode", "mapMode", "dexMode", "radius", "dexLimit", "waitSeconds", "weakenBoss", "hpPercent", "allowUnknown", "targets", "ball", "tpDelay", "capDelay", "skipAir", "balls", "autoEnter", "skipBoss", "pointOnce", "killNonSpecial", "killDexFull", "mapUnfilled", "requireCatchable", "muteToasts", "killOthers", "killSkipUnfilled", "skipSpecial", "specialMask", "killHits", "killRadius", "listMode", "respawnSeconds", "verifyCapture", "spotMode", "spotRadius", "spotStagger", "spotAttempts", "spotBatch", "resumeTimer", "autoRelease", "releaseCommand", "autoCraft", "releaseThreshold", "craftThreshold", "craftCommand", "releaseTalents", "killMode", "killOnFull", "spotSettleSeconds", "mapRadius", "mapWait", "dexRadius", "dexWait", "idleMine", "idleMineReturn", "recordSpecialOnly", "groupKill", "spotKillRadius", "spotKillHits"};
+    return std::find(std::begin(keys), std::end(keys), key) != std::end(keys);
 }
 
 bool Goto(double x, double y, double z, std::string& error) {
@@ -279,6 +431,11 @@ void RefreshPoints(ULONGLONG interval) {
         std::string collection_error;
         bool collection_ready = false;
         self.points_pending = false;
+        // Points come from the whole collection scan, which covers every map; a teleport into another
+        // map's coordinates lands on empty ground, so only this world's points are handed over.
+        int current_world{};
+        std::string world_error;
+        game_snapshot::CurrentWorldId(*self.api, current_world, world_error);
         const auto collection = snapshot.find("collection");
         if (collection != snapshot.end() && collection->is_object()) {
             collection_ready = collection->value("ready", false);
@@ -298,6 +455,8 @@ void RefreshPoints(ULONGLONG interval) {
                 for (const auto& item : *items) {
                     if (!item.is_object()) continue;
                     if (item.value("group", 0) != 5) continue;      // 5 = 奇波 / 强敌 / 栖息区 / 刷新点
+                    const int item_world = item.value("world", 0);
+                    if (current_world > 0 && item_world != 0 && item_world != current_world) continue;
                     ++group_items;
                     if (stride > 1 && (groupSeen++ % stride) != 0) continue;
                     if (rows >= 600) continue;
@@ -311,19 +470,23 @@ void RefreshPoints(ULONGLONG interval) {
                     auto source = item.value("source", std::string());
                     std::replace_if(source.begin(), source.end(),
                         [](char c) { return c == '|' || c == '\n' || c == '\r'; }, ' ');
+                    // 点位行：名称|坐标|地图对象 id|来源|petId（图鉴按 petId 索引，用来只挑未满的点位）
+                    const auto pet_id = item.value("pet_id", 0);
+                    // The object type separates a real spawn point from a habitat marker.
+                    auto kind = item.value("type_name", std::string());
+                    std::replace_if(kind.begin(), kind.end(),
+                        [](char c) { return c == '|' || c == '\n' || c == '\r'; }, ' ');
                     char line[384]{};
-                    std::snprintf(line, sizeof(line), "%s|%.2f|%.2f|%.2f|%d|%s\n",
-                        name.c_str(), x, y, z, id, source.c_str());
+                    std::snprintf(line, sizeof(line), "%s|%.2f|%.2f|%.2f|%d|%s|%d|%s\n",
+                        name.c_str(), x, y, z, id, source.c_str(), pet_id, kind.c_str());
                     text += line;
                     ++rows;
                 }
             }
         }
-        int world{};
-        std::string world_error;
-        if (game_snapshot::CurrentWorldId(*self.api, world, world_error) && world > 0) {
-            if (self.world_id && world != self.world_id) { self.next_points = 0; self.next_tick = GetTickCount64() + 3000; }   // 换图后立刻重扫下一轮
-            self.world_id = world;
+        if (current_world > 0) {
+            if (self.world_id && current_world != self.world_id) { self.next_points = 0; self.next_tick = GetTickCount64() + 3000; }   // 换图后立刻重扫下一轮
+            self.world_id = current_world;
         }
         self.points_text = std::move(text);
         self.point_group = group_items;
@@ -348,14 +511,273 @@ void RefreshPoints(ULONGLONG interval) {
     }
 }
 
+// ---- 记录点模式：F7 记录的多点（catch-points.json） ----
+Json& PointsDoc() {
+    auto& self = S();
+    if (!self.points_loaded) {
+        self.points_loaded = true;
+        self.points = Json{{"version", 1}, {"worlds", Json::object()}};
+        if (!self.points_path.empty()) {
+            try {
+                std::ifstream stream(self.points_path, std::ios::binary);
+                if (stream) {
+                    auto document = Json::parse(stream);
+                    if (document.is_object() && document.contains("worlds") && document["worlds"].is_object())
+                        self.points = std::move(document);
+                }
+            } catch (...) {}
+        }
+    }
+    return self.points;
+}
+
+bool HasAnySpawns() {
+    auto& self = S();
+    if (!self.points.contains("worlds") || !self.points["worlds"].is_object()) return false;
+    for (const auto& entry : self.points["worlds"].items()) {
+        const auto& node = entry.value();
+        if (node.is_object() && node.contains("spawns") && node["spawns"].is_array() && !node["spawns"].empty()) return true;
+    }
+    return false;
+}
+
+Json& SpotWorldNode(int world) {
+    auto& worlds = PointsDoc()["worlds"];
+    const auto key = std::to_string(world > 0 ? world : S().world_id);
+    if (!worlds.contains(key) || !worlds[key].is_object()) worlds[key] = Json{{"spawns", Json::array()}};
+    auto& node = worlds[key];
+    if (!node.contains("spawns") || !node["spawns"].is_array()) node["spawns"] = Json::array();
+    return node;
+}
+
+bool SavePoints(std::string& error) {
+    auto& self = S();
+    if (self.points_path.empty()) { error = "未配置数据目录"; return false; }
+    try {
+        const auto text = PointsDoc().dump(2) + "\n";
+        const auto path = self.points_path;
+        if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+        const auto staging = path.wstring() + L".tmp";
+        std::ofstream stream(std::filesystem::path(staging), std::ios::binary | std::ios::trunc);
+        if (!stream) { error = "无法写入 catch-points.json"; return false; }
+        stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+        stream.flush();
+        stream.close();
+        if (!MoveFileExW(staging.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            error = "无法替换 catch-points.json";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& exception) { error = exception.what(); return false; }
+}
+
+std::string SpotText() {
+    auto& self = S();
+    std::string text;
+    try {
+        for (const auto& point : SpotWorldNode(self.spot_world)["spawns"]) {
+            if (!point.is_object()) continue;
+            char line[128]{};
+            std::snprintf(line, sizeof(line), "P|%.2f|%.2f|%.2f\n",
+                point.value("x", 0.0), point.value("y", 0.0), point.value("z", 0.0));
+            text += line;
+        }
+    } catch (...) {}
+    return text;
+}
+
+bool RecordSpot(std::string& error) {
+    auto& self = S();
+    if (self.api) {
+        int world{};
+        std::string world_error;
+        if (game_snapshot::CurrentWorldId(*self.api, world, world_error) && world > 0) self.spot_world = world;
+    }
+    double x{}, y{}, z{};
+    if (!movement::GetPosition(x, y, z, error)) {
+        if (error.empty()) error = "无法读取玩家坐标";
+        return false;
+    }
+    auto& spawns = SpotWorldNode(self.spot_world)["spawns"];
+    spawns.push_back(Json{{"x", x}, {"y", y}, {"z", z}});
+    if (!SavePoints(error)) return false;
+    char text[128]{};
+    std::snprintf(text, sizeof(text), "已记录第 %d 个点（最后一个是待机点）", static_cast<int>(spawns.size()));
+    SetStatus(text);
+    return true;
+}
+
+void ClearSpots() {
+    auto& self = S();
+    SpotWorldNode(self.spot_world)["spawns"] = Json::array();
+    std::string error;
+    if (!SavePoints(error)) RememberError(error);
+    std::string ignored;
+    Evaluate("return __kibo_capture.resumeSweep()", ignored);
+    SetStatus("已清空当前世界的记录点");
+}
+
+bool DeleteSpot(int index) {
+    auto& self = S();
+    auto& spawns = SpotWorldNode(self.spot_world)["spawns"];
+    if (index < 0 || static_cast<std::size_t>(index) >= spawns.size()) return false;
+    spawns.erase(spawns.begin() + index);
+    std::string error;
+    if (!SavePoints(error)) { RememberError(error); return false; }
+    std::string ignored;
+    Evaluate("return __kibo_capture.resumeSweep()", ignored);
+    char text[96]{};
+    std::snprintf(text, sizeof(text), "已删除第 %d 个点，剩 %d 个", index + 1, static_cast<int>(spawns.size()));
+    SetStatus(text);
+    return true;
+}
+
+bool ExportPoints(std::string& error) {
+    auto& self = S();
+    try {
+        const auto text = PointsDoc().dump(2) + "\n";
+        const auto path = self.points_path.parent_path() / L"spot-points-export.json";
+        std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+        if (!stream) { error = "无法写入 spot-points-export.json"; return false; }
+        stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+        stream.flush();
+        if (!stream.good()) { error = "导出失败"; return false; }
+        SetStatus("已导出点位到 spot-points-export.json（可改完再导入）");
+        return true;
+    } catch (const std::exception& exception) { error = exception.what(); return false; }
+}
+
+bool ImportPoints(std::string& error) {
+    auto& self = S();
+    try {
+        const auto path = self.points_path.parent_path() / L"spot-points-export.json";
+        std::ifstream stream(path, std::ios::binary);
+        if (!stream) { error = "找不到 spot-points-export.json"; return false; }
+        auto document = Json::parse(stream);
+        if (!document.is_object() || !document.contains("worlds") || !document["worlds"].is_object()) {
+            error = "文件格式不对";
+            return false;
+        }
+        self.points = std::move(document);
+        self.points_loaded = true;
+        if (!SavePoints(error)) return false;
+        if (self.bound) {
+            std::string ignored;
+            Evaluate("return __kibo_capture.resumeSweep()", ignored);
+        }
+        SetStatus("已导入点位");
+        return true;
+    } catch (const std::exception& exception) { error = exception.what(); return false; }
+}
+
+// ---- 名单模式：待机点存储（catch-spots.json） ----
+Json& WaitsDoc() {
+    auto& self = S();
+    if (!self.waits_loaded) {
+        self.waits_loaded = true;
+        self.waits = Json{{"version", 1}, {"worlds", Json::object()}};
+        if (!self.storage_path.empty()) {
+            try {
+                std::ifstream stream(self.storage_path, std::ios::binary);
+                if (stream) {
+                    auto document = Json::parse(stream);
+                    if (document.is_object() && document.contains("worlds") && document["worlds"].is_object())
+                        self.waits = std::move(document);
+                }
+            } catch (...) {}
+        }
+    }
+    return self.waits;
+}
+
+bool SaveWaits(std::string& error) {
+    auto& self = S();
+    if (self.storage_path.empty()) { error = "未配置数据目录"; return false; }
+    try {
+        const auto text = WaitsDoc().dump(2) + "\n";
+        const auto path = self.storage_path;
+        if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path());
+        const auto staging = path.wstring() + L".tmp";
+        std::ofstream stream(std::filesystem::path(staging), std::ios::binary | std::ios::trunc);
+        if (!stream) { error = "无法写入 catch-spots.json"; return false; }
+        stream.write(text.data(), static_cast<std::streamsize>(text.size()));
+        stream.flush();
+        stream.close();
+        if (!MoveFileExW(staging.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            error = "无法替换 catch-spots.json";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& exception) { error = exception.what(); return false; }
+}
+
+int WaitWorldId() {
+    auto& self = S();
+    return self.wait_world > 0 ? self.wait_world : self.world_id;
+}
+
+std::string WaitLine() {
+    auto& self = S();
+    try {
+        auto& worlds = WaitsDoc()["worlds"];
+        const auto key = std::to_string(WaitWorldId());
+        const auto found = worlds.find(key);
+        if (found == worlds.end() || !found->is_object()) return {};
+        char line[160]{};
+        std::snprintf(line, sizeof(line), "W|%.2f|%.2f|%.2f\n",
+            found->value("x", 0.0), found->value("y", 0.0), found->value("z", 0.0));
+        return line;
+    } catch (...) { return {}; }
+}
+
+bool RecordWaitPoint(std::string& error) {
+    auto& self = S();
+    if (self.api) {
+        int world{};
+        std::string world_error;
+        if (game_snapshot::CurrentWorldId(*self.api, world, world_error) && world > 0) self.wait_world = world;
+    }
+    double x{}, y{}, z{};
+    if (!movement::GetPosition(x, y, z, error)) {
+        if (error.empty()) error = "无法读取玩家坐标";
+        return false;
+    }
+    WaitsDoc()["worlds"][std::to_string(WaitWorldId())] = Json{{"x", x}, {"y", y}, {"z", z}};
+    if (!SaveWaits(error)) return false;
+    SetStatus("已记录待机点（每轮抓完后会飞到这附近等待刷新）");
+    return true;
+}
+
+void ClearWaitPoint() {
+    WaitsDoc()["worlds"].erase(std::to_string(WaitWorldId()));
+    std::string error;
+    if (!SaveWaits(error)) RememberError(error);
+    std::string ignored;
+    Evaluate("return __kibo_capture.resumeSweep()", ignored);
+    SetStatus("已清除待机点");
+}
+
+std::string PointInputText() {
+    const auto& self = S();
+    auto spot_text = self.points_text;
+    if (self.mode == 4 && !spot_text.empty() && spot_text.back() != '\n') spot_text += '\n';
+    if (self.mode == 4) spot_text += WaitLine();
+    if (self.mode == 5 || self.mode == 6) spot_text = SpotText();
+    return spot_text;
+}
+
 std::string BuildTickSource() {
     auto& self = S();
     const auto targets = !self.inputs_sent || self.sent_targets != self.targets_text ? Quote(self.targets_text) : "nil";
-    const auto points = !self.inputs_sent || self.sent_points != self.points_text ? Quote(self.points_text) : "nil";
+    const auto spot_text = PointInputText();
+    const auto points = !self.inputs_sent || self.sent_points != spot_text ? Quote(spot_text) : "nil";
     char head[320]{};
     std::snprintf(head, sizeof(head),
         "return __kibo_capture.tick(%d,%.1f,%d,%d,%s,%.1f,%s,%s,",
-        self.mode, self.radius, self.dex_limit, self.wait_seconds,
+        self.mode,
+        self.mode == 1 ? self.map_radius : (self.mode == 2 ? self.dex_radius : self.radius),
+        self.dex_limit,
+        self.mode == 1 ? self.map_wait : (self.mode == 2 ? self.dex_wait : self.wait_seconds),
         self.weaken_boss ? "true" : "false", self.hp_percent,
         self.allow_unknown ? "true" : "false",
         self.arrived ? "true" : "false");
@@ -364,9 +786,35 @@ std::string BuildTickSource() {
         std::to_string(self.tp_delay) + "," + std::to_string(self.cap_delay) + "," +
         (self.skip_air ? "true" : "false") + "," + Quote(self.balls_allowed) + "," +
         (self.skip_boss ? "true" : "false") + "," + (self.point_once ? "true" : "false") + "," +
-        (self.kill_non_special ? "true" : "false") + "," + (self.kill_dex_full ? "true" : "false") + "," + (self.map_unfilled ? "true" : "false") + "," + (self.require_catchable ? "true" : "false") + "," + (self.mute_toasts ? "true" : "false") + "," + (self.kill_others ? "true" : "false") + "," + (self.kill_skip_unfilled ? "true" : "false") + ")";
+        (self.kill_non_special ? "true" : "false") + "," + (self.kill_dex_full ? "true" : "false") + "," + (self.map_unfilled ? "true" : "false") + "," + (self.require_catchable ? "true" : "false") + "," + (self.mute_toasts ? "true" : "false") + "," + (self.kill_others ? "true" : "false") + "," + (self.kill_skip_unfilled ? "true" : "false") + "," +
+        (self.skip_special ? "true" : "false") + "," + std::to_string(self.special_mask) + "," +
+        std::to_string(self.kill_hits) + "," + std::to_string(self.kill_radius) + "," +
+        std::to_string(self.respawn_seconds) + "," + (self.verify_capture ? "true" : "false") + "," +
+        std::to_string(self.spot_radius) + "," + std::to_string(self.spot_stagger) + "," +
+        std::to_string(self.spot_attempts) + "," + (self.spot_batch ? "true" : "false") + "," +
+        (self.resume_timer ? "true" : "false") + "," +
+        (self.auto_release ? "true" : "false") + "," + (self.auto_craft ? "true" : "false") + "," +
+        std::to_string(self.release_threshold) + "," + std::to_string(self.craft_threshold) + "," +
+        (self.kill_on_full ? "true" : "false") + "," + std::to_string(self.spot_kill_radius) + "," + std::to_string(self.spot_settle_seconds) + "," + (self.record_special_only ? "true" : "false") + "," + std::to_string(self.spot_kill_hits) + "," + (self.group_kill ? "true" : "false") + ")";
 }
 }   // namespace
+
+void CancelTask();
+
+void SetStorageDirectory(const std::filesystem::path& root) {
+    auto& self = S();
+    self.storage_path = root.empty() ? std::filesystem::path() : (root / L"catch-spots.json");
+    self.points_path = root.empty() ? std::filesystem::path() : (root / L"catch-points.json");
+    self.waits_loaded = false;
+    self.points_loaded = false;
+    self.points_checked = false;
+    self.targets_loaded = false;
+    self.points = Json::object();
+    self.waits = Json::object();
+}
+
+
+void SetLogSink(LogSink sink) { g_log = sink; }
 
 bool Initialize(Il2cpp& api, LuaBridge& lua, std::string& error) {
     error.clear();
@@ -385,9 +833,11 @@ bool Initialize(Il2cpp& api, LuaBridge& lua, std::string& error) {
         self.reasons.clear();
         for (const auto key : {"enabled", "nearMode", "mapMode", "dexMode", "radius", "dexLimit",
                                "waitSeconds", "weakenBoss", "hpPercent", "allowUnknown", "targets", "ball",
-                               "tpDelay", "capDelay", "skipAir", "balls", "autoEnter", "skipBoss", "pointOnce", "killNonSpecial", "killDexFull", "mapUnfilled", "requireCatchable", "muteToasts", "killOthers", "killSkipUnfilled"}) {
+                               "tpDelay", "capDelay", "skipAir", "balls", "autoEnter", "skipBoss", "pointOnce", "killNonSpecial", "killDexFull", "mapUnfilled", "requireCatchable", "muteToasts", "killOthers", "killSkipUnfilled", "skipSpecial", "specialMask", "killHits", "killRadius", "listMode", "respawnSeconds", "verifyCapture", "spotMode", "spotRadius", "spotStagger", "spotAttempts", "spotBatch", "resumeTimer"}) {
             self.reasons[key] = "";
         }
+        WaitsDoc();
+        PointsDoc();
         if (!world_map::Available("groundTeleport")) self.reasons["enabled"] = world_map::Reason("groundTeleport");
         self.inputs_sent = false;
         self.bound = true;
@@ -411,27 +861,46 @@ bool Set(std::string_view key, double value, std::string& error) {
         const bool disable = value == 0 && (key == "enabled" || key == "nearMode" || key == "mapMode");
         if (!disable) Require(Available(key), Reason(key));
         const bool on = value != 0;
+        const int previous_mode = self.mode;
         if (key == "enabled") {
             self.enabled = on;
+            if (on) self.mode = self.selected_mode;
+            if (on) { std::string ignored; Evaluate("return __kibo_capture.onEnabled()", ignored); }
             self.next_tick = 0;
             self.arrived = false;
             if (!on) {
+                CancelTask();
+                movement::CancelMineCollection();
+                self.mining_scanning=self.mining_active=self.mining_waiting=false;
                 self.goto_pending = false;
                 self.goto_deadline = 0;
                 std::string ignored;
+                char source[96]{};
+                std::snprintf(source, sizeof(source), "return __kibo_capture.setResumeTimer(%s)",
+                    self.resume_timer ? "true" : "false");
+                Evaluate(source, ignored);
                 Evaluate("return __kibo_capture.stop()", ignored);
+            }
+            if (!self.resume_timer) {
+                self.wait_until = 0;
+                self.wait_reported = ~0ull;
+                self.wait_note.clear();
+            }
+            if (!on) {
                 // 关闭时取消任何在途贴地传送，避免 PlayerToOutStuck 抑制残留导致角色失控。
                 std::string cancel_error;
                 world_map::CancelTransfer(cancel_error);
                 self.phase = "idle";
                 self.status.clear();
             }
+            g_log(LogLevel::info, "capture: set enabled=" + std::string(on ? "true" : "false") +
+                " mode=" + std::to_string(self.mode) + " selected=" + std::to_string(self.selected_mode));
         } else if (key == "nearMode") {
-            if (on) self.mode = 0;
+            if (on) { self.mode = 0; self.selected_mode = 0; }
         } else if (key == "mapMode") {
-            if (on) self.mode = 1;
+            if (on) { self.mode = 1; self.selected_mode = 1; }
         } else if (key == "dexMode") {
-            if (on) self.mode = 2;
+            if (on) { self.mode = 2; self.selected_mode = 2; }
         } else if (key == "ball") self.ball_override = static_cast<int>(std::clamp(value, 0.0, 99999999.0));
         else if (key == "tpDelay") self.tp_delay = std::clamp(value, 0.0, 15.0);
         else if (key == "capDelay") self.cap_delay = std::clamp(value, 0.0, 60.0);
@@ -446,11 +915,78 @@ bool Set(std::string_view key, double value, std::string& error) {
         else if (key == "muteToasts") self.mute_toasts = on;
         else if (key == "killOthers") self.kill_others = on;
         else if (key == "killSkipUnfilled") self.kill_skip_unfilled = on;
+        else if (key == "skipSpecial") self.skip_special = on;
+        else if (key == "specialMask") self.special_mask = static_cast<int>(std::clamp(value, 0.0, 63.0));
+        else if (key == "killHits") self.kill_hits = static_cast<int>(std::clamp(value, 1.0, 10.0));
+        else if (key == "killRadius") self.kill_radius = std::clamp(value, 5.0, 60.0);
         else if (key == "radius") self.radius = std::clamp(value, 5.0, 120.0);
         else if (key == "waitSeconds") self.wait_seconds = static_cast<int>(std::clamp(value, 1.0, 30.0));
         else if (key == "weakenBoss") self.weaken_boss = on;
         else if (key == "hpPercent") self.hp_percent = std::clamp(value, 5.0, 60.0);
+        else if (key == "listMode") {
+            if (on) { self.mode = 4; self.selected_mode = 4; }
+            self.next_tick = 0;
+        }
+        else if (key == "killMode") {
+            if (on) { self.mode = 6; self.selected_mode = 6; }
+        } else if (key == "spotMode") {
+            if (on) { self.mode = 5; self.selected_mode = 5; }
+            self.next_tick = 0;
+        }
+        else if (key == "spotRadius") self.spot_radius = std::clamp(value, 5.0, 500.0);
+        else if (key == "spotStagger") self.spot_stagger = std::clamp(value, 0.1, 10.0);
+        else if (key == "spotAttempts") self.spot_attempts = static_cast<int>(std::clamp(value, 1.0, 100.0));
+        else if (key == "spotBatch") self.spot_batch = on;
+        else if (key == "respawnSeconds") self.respawn_seconds = static_cast<int>(std::clamp(value, 0.0, 7200.0));
+        else if (key == "verifyCapture") self.verify_capture = on;
+        else if (key == "resumeTimer") self.resume_timer = on;
+        else if (key == "autoRelease") self.auto_release = on;
+        else if (key == "killOnFull") self.kill_on_full = on;
+        else if (key == "spotKillRadius") self.spot_kill_radius = std::clamp(value, 5.0, 120.0);
+        else if (key == "spotSettleSeconds") self.spot_settle_seconds = static_cast<int>(std::clamp(value, 2.0, 60.0));
+        else if (key == "mapRadius") self.map_radius = std::clamp(value, 5.0, 120.0);
+        else if (key == "mapWait") self.map_wait = static_cast<int>(std::clamp(value, 1.0, 30.0));
+        else if (key == "dexRadius") self.dex_radius = std::clamp(value, 5.0, 120.0);
+        else if (key == "dexWait") self.dex_wait = static_cast<int>(std::clamp(value, 1.0, 30.0));
+        else if (key == "idleMine") {
+            self.idle_mine = on;
+            if(!on) {
+                movement::CancelMineCollection();
+                self.mining_scanning=self.mining_active=self.mining_waiting=false;
+            }
+        }
+        else if (key == "idleMineReturn") self.idle_mine_return = static_cast<int>(std::clamp(value, 5.0, 120.0));
+        else if (key == "recordSpecialOnly") self.record_special_only = on;
+        else if (key == "spotKillHits") self.spot_kill_hits = static_cast<int>(std::clamp(value, 1.0, 10.0));
+        else if (key == "groupKill") self.group_kill = on;
+        else if (key == "autoCraft") self.auto_craft = on;
+        else if (key == "releaseThreshold") self.release_threshold = static_cast<int>(std::clamp(value, 0.0, 600.0));
+        else if (key == "craftThreshold") self.craft_threshold = static_cast<int>(std::clamp(value, 0.0, 999999.0));
         else if (key == "allowUnknown") self.allow_unknown = on;
+        if (self.mode != previous_mode) {
+            CancelTask();
+            movement::CancelMineCollection();
+            self.mining_scanning = self.mining_active = self.mining_waiting = false;
+            self.mine_scanned = self.mine_exhausted = false;
+            self.next_mine_at = 0;
+            self.wait_until = 0;
+            self.wait_reported = ~0ull;
+            self.wait_note.clear();
+            self.next_tick = 0;
+            self.next_retry = 0;
+            self.goto_pending = self.arrived = false;
+            self.goto_deadline = 0;
+            std::string ignored;
+            world_map::CancelTransfer(ignored);
+            // A different mode starts a new route; pause/resume of the same mode keeps its preference.
+            Evaluate("return __kibo_capture.setResumeTimer(false)", ignored);
+            Evaluate("return __kibo_capture.stop()", ignored);
+            Evaluate(self.resume_timer ? "return __kibo_capture.setResumeTimer(true)"
+                                       : "return __kibo_capture.setResumeTimer(false)", ignored);
+            self.phase = "idle";
+            self.status.clear();
+            g_log(LogLevel::info, "capture: set " + std::string(key) + " mode=" + std::to_string(self.mode));
+        }
         return true;
     } catch (const std::exception& exception) { error = exception.what(); return false; }
 }
@@ -460,13 +996,32 @@ bool SetText(std::string_view key, std::string_view value, std::string& error) {
     auto& self = S();
     try {
         Require(self.initialized, "捕捉尚未初始化");
-        if (key != "targets" && key != "balls") { error = "未知的捕捉文本设置项"; return false; }
+        if (key != "targets" && key != "balls" && key != "releaseCommand" && key != "craftCommand" && key != "releaseTalents") { error = "未知的捕捉文本设置项"; return false; }
+        if (key == "releaseTalents") {
+            self.release_talents = Trim(value);
+            if (self.release_talents.size() > 32) self.release_talents.resize(32);
+            self.next_tick = 0;
+            return true;
+        }
+        if (key == "craftCommand") {
+            self.craft_command = Trim(value);
+            if (self.craft_command.size() > 512) self.craft_command.resize(512);
+            self.next_tick = 0;
+            return true;
+        }
+        if (key == "releaseCommand") {
+            self.release_command = Trim(value);
+            if (self.release_command.size() > 512) self.release_command.resize(512);
+            self.next_tick = 0;
+            return true;
+        }
         if (key == "balls") {
             self.balls_allowed = Trim(value);
             if (self.balls_allowed.size() > 200) self.balls_allowed.resize(200);
             self.next_tick = 0;
             return true;
         }
+        if (Trim(value).empty()) return true;
         std::vector<std::string> names;
         std::size_t offset = 0;
         std::size_t total = 0;
@@ -488,17 +1043,45 @@ bool SetText(std::string_view key, std::string_view value, std::string& error) {
         }
         self.targets = std::move(names);
         RefreshTargetsText();
+        SaveTargetsFile();
+        PushTargetsToLua();
         self.next_tick = 0;
         self.next_points = 0;
         return true;
     } catch (const std::exception& exception) { error = exception.what(); return false; }
 }
 
+void StartTask(std::string command, int kind);
+
 bool UiCommand(std::string_view action, std::string_view name, std::string& error) {
     error.clear();
     auto& self = S();
+    if (action == "runRelease" || action == "runCraft") {
+        try {
+            Require(self.initialized, "捕捉尚未初始化");
+            if (self.releasing) { error = "已有放生/制作任务在执行"; return false; }
+            StartTask(action == "runRelease" ? self.release_command : self.craft_command,
+                      action == "runRelease" ? 0 : 1);
+            return true;
+        } catch (const std::exception& exception) { error = exception.what(); return false; }
+    }
     try {
         Require(self.initialized, "捕捉尚未初始化");
+        if (!self.targets_loaded && self.bound && !self.storage_path.empty()) LoadTargetsFile();
+        if (!self.points_checked && self.bound && !self.points_path.empty()) {
+            self.points_checked = true;
+            try {
+                PointsDoc();
+                if (!HasAnySpawns()) {
+                    const auto export_path = self.points_path.parent_path() / L"spot-points-export.json";
+                    if (std::filesystem::exists(export_path)) {
+                        std::string import_error;
+                        ImportPoints(import_error);
+                    }
+                }
+            } catch (...) {
+            }
+        }
         if (action == "addTarget") {
             auto trimmed = Trim(name);
             if (trimmed.empty()) { error = "请填写奇波名称"; return false; }
@@ -507,6 +1090,7 @@ bool UiCommand(std::string_view action, std::string_view name, std::string& erro
             if (self.targets.size() >= kMaxTargets) { error = "捕捉目标数量已达上限"; return false; }
             self.targets.push_back(std::move(trimmed));
             RefreshTargetsText();
+            SaveTargetsFile();
             ++self.targets_revision;
             self.next_tick = 0;
             return true;
@@ -515,14 +1099,104 @@ bool UiCommand(std::string_view action, std::string_view name, std::string& erro
             const auto trimmed = Trim(name);
             std::erase(self.targets, trimmed);
             RefreshTargetsText();
+            SaveTargetsFile();
             ++self.targets_revision;
             self.next_tick = 0;
+            return true;
+        }
+        if (action == "exportTargets") {
+            SaveTargetsFile();
+            SetStatus("已导出奇波名字到 catch-targets.json");
+            return true;
+        }
+        if (action == "importTargets") {
+            LoadTargetsFile();
+            self.targets_revision++;
+            self.next_tick = 0;
+            SetStatus("已从 catch-targets.json 导入奇波名字");
             return true;
         }
         if (action == "clearTargets") {
             self.targets.clear();
             RefreshTargetsText();
+            SaveTargetsFile();
             ++self.targets_revision;
+            return true;
+        }
+        if (action == "teleport") {
+            // name 形如 "x|z"，用与收集页相同的贴地传送
+            const auto sep = name.find('|');
+            if (sep == std::string::npos) { error = "坐标格式错误"; return false; }
+            try {
+                const double x = std::stod(std::string(name.substr(0, sep)));
+                const double z = std::stod(std::string(name.substr(sep + 1)));
+                if (!world_map::GroundTeleport(x, 0.0, z, false, 400, error)) {
+                    if (error.empty()) error = "传送被拒绝";
+                    return false;
+                }
+                SetStatus("已传送到记录点");
+                self.next_tick = GetTickCount64() + 1500;
+                return true;
+            } catch (const std::exception& exception) { error = exception.what(); return false; }
+        }
+        if (action == "mineTest") {
+            if (!self.api || !self.lua) { error = "游戏还未就绪"; return false; }
+            std::string mine_error;
+            const bool ok=movement::CollectNextMine(mine_error);
+            {
+                char line[512]{};
+                std::snprintf(line, sizeof(line), "capture: mine test %s err=%s", ok ? "ok" : "fail", mine_error.c_str());
+                g_log(LogLevel::info, line);
+            }
+            SetStatus(ok ? ("挖矿测试：" + mine_error) : ("挖矿测试失败：" + mine_error));
+            return true;
+        }
+        if (action == "exportSpecialRecords") {
+            std::string dump;
+            if (!Evaluate("return __kibo_capture.exportSpecialRecords()", dump)) { error = "导出特殊记录失败"; return false; }
+            const auto path = self.storage_path.parent_path() / L"special-records.txt";
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            if (!stream) { error = "无法写入 special-records.txt"; return false; }
+            stream.write(dump.data(), static_cast<std::streamsize>(dump.size()));
+            SetStatus("特殊个体记录已导出 Kibo/special-records.txt");
+            return true;
+        }
+        if (action == "clearSpecialRecords") {
+            std::string ignored;
+            Evaluate("return __kibo_capture.clearSpecialRecords()", ignored);
+            SetStatus("特殊个体记录已清空");
+            return true;
+        }
+        if (action == "probeUI") {
+            std::string dump;
+            if (!Evaluate("return __kibo_capture.probeUI()", dump)) {
+                error = self.lua_error.empty() ? "界面诊断失败" : self.lua_error;
+                return false;
+            }
+            const auto path = self.storage_path.parent_path() / L"ui-probe.txt";
+            std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+            if (!stream) { error = "无法写入 ui-probe.txt"; return false; }
+            stream.write(dump.data(), static_cast<std::streamsize>(dump.size()));
+            stream.flush();
+            SetStatus("界面诊断已写入 Kibo/ui-probe.txt");
+            return true;
+        }
+        if (action == "probeRelease") {
+            std::string dump;
+            if (!Evaluate("return __kibo_capture.probeRelease()", dump)) {
+                error = self.lua_error.empty() ? "放生诊断失败" : self.lua_error;
+                return false;
+            }
+            const auto path = self.storage_path.parent_path() / L"release-probe.txt";
+            std::ofstream stream(path, std::ios::binary | std::ios::app);
+            if (!stream) { error = "无法写入 release-probe.txt"; return false; }
+            const auto header = std::string("\n===== probe ") + std::to_string(GetTickCount64()) + " =====\n";
+            stream.write(header.data(), static_cast<std::streamsize>(header.size()));
+            stream.write(dump.data(), static_cast<std::streamsize>(dump.size()));
+            stream.write("\n", 1);
+            stream.flush();
+            SetStatus("放生诊断已写入 Kibo/release-probe.txt");
+            self.snapshot_at = 0;
             return true;
         }
         if (action == "probe") {
@@ -539,6 +1213,50 @@ bool UiCommand(std::string_view action, std::string_view name, std::string& erro
             self.snapshot_at = 0;
             SetStatus("已请求刷新附近奇波");
             return true;
+        }
+        if (action == "recordWaitPoint") {
+            const bool ok = RecordWaitPoint(error);
+            self.snapshot_at = 0;
+            return ok;
+        }
+        if (action == "clearWaitPoint") {
+            ClearWaitPoint();
+            self.snapshot_at = 0;
+            self.next_tick = 0;
+            return true;
+        }
+        if (action == "recordSpot") {
+            const bool ok = RecordSpot(error);
+            self.snapshot_at = 0;
+            return ok;
+        }
+        if (action == "clearSpots") {
+            ClearSpots();
+            self.snapshot_at = 0;
+            self.next_tick = 0;
+            return true;
+        }
+        if (action == "deleteSpot") {
+            const auto trimmed = Trim(name);
+            int index{};
+            const auto parsed = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), index);
+            if (parsed.ec != std::errc{} || parsed.ptr != trimmed.data() + trimmed.size()) { error = "点位序号无效"; return false; }
+            const bool removed = DeleteSpot(index);
+            self.snapshot_at = 0;
+            self.next_tick = 0;
+            if (!removed) { error = "删除点位失败"; return false; }
+            return true;
+        }
+        if (action == "exportSpots") {
+            const bool ok = ExportPoints(error);
+            self.snapshot_at = 0;
+            return ok;
+        }
+        if (action == "importSpots") {
+            const bool ok = ImportPoints(error);
+            self.snapshot_at = 0;
+            self.next_tick = 0;
+            return ok;
         }
         if (action == "reset") {
             self.next_points = 0;
@@ -579,11 +1297,232 @@ void AutoEnter() {
     }
 }
 
+std::filesystem::path ReleaseResultPath() {
+    auto& self = S();
+    if (self.storage_path.empty()) return {};
+    return self.storage_path.parent_path() / L"release-result.txt";
+}
+
+void ResetReleasePending();
+void PauseLuaClock();
+void CancelTask() {
+    auto& self=S();
+    self.task_process.Cancel();self.releasing=false;self.task_retry=false;
+    self.release_started=0;self.task_poll_at=0;self.task_command.clear();
+    std::error_code ec;if(!self.storage_path.empty())std::filesystem::remove(ReleaseResultPath(),ec);
+    if(self.bound)ResetReleasePending();
+    PauseLuaClock();
+}
+
+void ResetReleasePending() {
+    std::string ignored;
+    Evaluate("return __kibo_capture.taskFinished()", ignored);
+}
+
+void PauseLuaClock() {
+    auto& self = S();
+    if (!self.task_clock_start) return;
+    const auto elapsed = (GetTickCount64() - self.task_clock_start) / 1000.0;
+    self.task_clock_start = 0;
+    if (elapsed > 0.5 && self.bound) {
+        char text[96]{};
+        std::snprintf(text, sizeof(text), "return __kibo_capture.addClockOffset(%.3f)", elapsed);
+        std::string ignored;
+        Evaluate(text, ignored);
+    }
+}
+
+void BeginTaskRetry(const std::string& outcome) {
+    auto& self = S();
+    self.task_process.Cancel();
+    self.releasing = false;
+    self.release_started = 0;
+    ResetReleasePending();
+    PauseLuaClock();
+    self.task_retry = true;
+    self.task_retry_since = GetTickCount64();
+    self.task_retry_at = self.task_retry_since + 60000;
+    SetStatus(outcome + "，1 分钟后重试");
+}
+
+void FinishRelease(std::string outcome) {
+    auto& self = S();
+    self.task_process.Cancel();
+    self.releasing = false;
+    self.release_started = 0;
+    self.task_retry = false;
+    self.task_command.clear();
+    PauseLuaClock();
+    ResetReleasePending();
+    SetStatus(outcome.empty() ? (self.task_kind == 0 ? "自动放生完成" : "自动制作完成") : outcome);
+    std::error_code ec;
+    std::filesystem::remove(ReleaseResultPath(), ec);
+}
+
+void PollRelease() {
+    auto& self = S();
+    const auto path = ReleaseResultPath();
+    const auto now=GetTickCount64();
+    if(now<self.task_poll_at)return;
+    self.task_poll_at=now+500;
+    std::string content;
+    if (!path.empty()) {
+        std::ifstream stream(path, std::ios::binary);
+        if (stream) std::getline(stream, content);
+    }
+    if (!content.empty()) {
+        if (content.rfind("ok", 0) == 0) FinishRelease(self.task_kind == 0 ? "自动放生完成" : "自动制作完成");
+        else if (content.rfind("fail|config:", 0) == 0) {
+            FinishRelease(content.substr(5));
+            self.enabled = false;
+            std::string ignored;
+            Evaluate("return __kibo_capture.stop()", ignored);
+            RememberError(content.substr(5) + "；修正配置后重新启用捕捉");
+        }
+        else if (content.rfind("fail", 0) == 0) BeginTaskRetry(self.task_kind == 0 ? "自动放生失败（看脚本输出）" : "自动制作失败（看脚本输出）");
+        else FinishRelease(content);
+        return;
+    }
+    if (self.task_process.Exited()) {
+        BeginTaskRetry("外部放生脚本结束，但没有返回结果");
+        return;
+    }
+    if (self.release_started && GetTickCount64() - self.release_started > 300000) {
+        self.task_process.Cancel();
+        BeginTaskRetry("自动放生超时（5 分钟）");
+    }
+}
+
+std::string Utf8Path(const std::filesystem::path& path) {
+    const auto wide = path.wstring();
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    std::string text(static_cast<std::size_t>(bytes > 0 ? bytes : 0), '\0');
+    if (bytes > 0) WideCharToMultiByte(CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), text.data(), bytes, nullptr, nullptr);
+    return text;
+}
+
+void StartTask(std::string command, int kind) {
+    auto& self = S();
+    if(self.releasing)return;
+    self.task_kind = kind;
+    if(command.empty() && !self.storage_path.empty()) {
+        const auto root=self.storage_path.parent_path();
+        const auto bundled=root/L"tools"/L"automation"/L"KiboAutomation.exe";
+        if(std::filesystem::is_regular_file(bundled)) {
+            command="\""+Utf8Path(bundled)+"\" --task "+(kind==0?"release":"craft");
+        } else {
+            const auto folder=kind==0?L"release_bot":L"craft_bot";
+            const auto file=kind==0?L"release_bot.py":L"craft_bot.py";
+            const auto script=root/L"tools"/folder/file;
+            if(std::filesystem::is_regular_file(script)) command="py -3 \""+Utf8Path(script)+"\"";
+        }
+        if(!command.empty()) {
+            command+=" --once --result {result}";
+            if(kind==0)command+=" --talents {talents}";
+        }
+    }
+    if(command.empty()) {
+        self.next_retry=GetTickCount64()+60000;
+        ResetReleasePending();
+        SetStatus(kind==0?"未找到放生程序或配置命令":"未找到制作程序或配置命令");
+        return;
+    }
+    if(command.find("--delay")==std::string::npos)command+=" --delay 3";
+    if(command.find("--pid")==std::string::npos)command+=" --pid "+std::to_string(GetCurrentProcessId());
+    CloseMenuForAutomation();
+    const auto path = ReleaseResultPath();
+    if (path.empty()) {
+        self.releasing = false;
+        self.next_retry = GetTickCount64() + 60000;
+        ResetReleasePending();
+        SetStatus("放生结果文件路径不可用");
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    if (kind == 0) {
+        const auto talent_marker = command.find("{talents}");
+        if (talent_marker != std::string::npos) command.replace(talent_marker, 9, self.release_talents.empty() ? "t1,t2" : self.release_talents);
+    }
+    const auto marker = command.find("{result}");
+    if (marker != std::string::npos) {
+        const auto wide_path = path.wstring();
+        const int bytes = WideCharToMultiByte(CP_UTF8, 0, wide_path.c_str(),
+            static_cast<int>(wide_path.size()), nullptr, 0, nullptr, nullptr);
+        std::string utf8(static_cast<std::size_t>(bytes > 0 ? bytes : 0), '\0');
+        if (bytes > 0) WideCharToMultiByte(CP_UTF8, 0, wide_path.c_str(),
+            static_cast<int>(wide_path.size()), utf8.data(), bytes, nullptr, nullptr);
+        command.replace(marker, 8, "\"" + utf8 + "\"");
+    }
+    std::wstring wide = Widen(command);
+    if (wide.empty()) {
+        self.releasing = false;
+        self.next_retry = GetTickCount64() + 60000;
+        ResetReleasePending();
+        SetStatus("放生命令无法转换");
+        return;
+    }
+    if (kind == 0) {
+        std::string opened;
+        Evaluate("return __kibo_capture.openPetBox()", opened);
+        if (!opened.empty()) g_log(LogLevel::info, "capture: release open pet box: " + opened);
+
+    }
+    g_log(LogLevel::info, "capture: task command: " + command);
+    const auto task_log = self.storage_path.empty() ? std::filesystem::path{} : self.storage_path.parent_path() / L"task-output.log";
+    DWORD launch_error{};
+    if(!self.task_process.Start(std::move(wide), self.storage_path.parent_path(), task_log, launch_error)) {
+        self.releasing = false;
+        self.next_retry = GetTickCount64() + 60000;
+        ResetReleasePending();
+        SetStatus((kind == 0 ? "启动放生脚本失败（错误码 " : "启动制作脚本失败（错误码 ") + std::to_string(launch_error) + "）");
+        return;
+    }
+    g_log(LogLevel::info, std::string("capture: start task ") + (kind == 0 ? "release" : "craft"));
+    self.release_started = GetTickCount64();
+    self.task_poll_at = 0;
+    self.releasing = true;
+    self.task_retry = false;
+    self.task_command = command;
+    self.task_clock_start = GetTickCount64();
+    SetStatus(kind == 0 ? "正在自动放生…" : "正在自动制作…");
+}
+
+void RememberWaitPosition() {
+    auto& self = S();
+    self.last_spot_valid = false;
+    self.last_spot_world = 0;
+    if (!self.api) return;
+    std::string error;
+    int world{};
+    if (!game_snapshot::CurrentWorldId(*self.api, world, error) || world <= 0) return;
+    self.last_spot_world = world;
+    self.last_spot_valid = movement::GetPosition(
+        self.last_spot_x, self.last_spot_y, self.last_spot_z, error);
+}
+
 void Tick() {
     auto& self = S();
     if (!self.initialized || !self.api || !self.api->IsGameThread()) return;
     try {
+
         const auto now = GetTickCount64();
+        if (self.releasing) { PollRelease(); return; }
+    if (self.task_retry) {
+        const auto now = GetTickCount64();
+        if (now >= self.task_retry_at) {
+            const auto waited = (now - self.task_retry_since) / 1000.0;
+            self.task_retry = false;
+            if (self.bound) {
+                char text[96]{};
+                std::snprintf(text, sizeof(text), "return __kibo_capture.addClockOffset(%.3f)", waited);
+                std::string ignored;
+                Evaluate(text, ignored);
+            }
+            if (!self.task_command.empty()) StartTask(self.task_command, self.task_kind);
+        }
+        return;
+    }
         // 传送在途超时保护：贴地传送会挂 PlayerToOutStuck 抑制位置校正，
         // 若传输一直不结束，角色会被“钉住”无法移动。超过 6 秒强制取消。
         if (world_map::Pending()) {
@@ -612,6 +1551,141 @@ void Tick() {
             }
             return;
         }
+        if (self.wait_until && self.last_spot_world > 0) {
+            int world{};
+            std::string error;
+            if (game_snapshot::CurrentWorldId(*self.api, world, error) && world > 0 && world != self.last_spot_world) {
+                self.wait_until = now;
+                self.last_spot_valid = false;
+            }
+        }
+        // 名单模式一轮结束后的待机：不调 Lua、不扫点位，只刷倒计时
+        if (self.wait_until) {
+            if (now < self.wait_until) {
+                const auto remaining = (self.wait_until - now + 999) / 1000;
+                if (remaining != self.wait_reported) {
+                    self.wait_reported = remaining;
+                    const auto minutes = remaining / 60;
+                    const auto seconds = remaining % 60;
+                    char text[320]{};
+                    if (!self.wait_note.empty())
+                        std::snprintf(text, sizeof(text), "%s（剩余 %llu 分 %02llu 秒）", self.wait_note.c_str(),
+                            static_cast<unsigned long long>(minutes), static_cast<unsigned long long>(seconds));
+                    else
+                        std::snprintf(text, sizeof(text), "名单模式待机：%llu 分 %02llu 秒",
+                            static_cast<unsigned long long>(minutes), static_cast<unsigned long long>(seconds));
+                    self.phase = "wait";
+                    SetStatus(text);
+                }
+                if (self.idle_mine && !self.mine_exhausted) {
+                    const auto remaining_ms = self.wait_until - now;
+                    if (remaining_ms > static_cast<ULONGLONG>(self.idle_mine_return + 4) * 1000) {
+                        if (self.mining_waiting) {
+                            if (now >= self.mining_check_at) {
+                                self.mining_check_at = now + 1000;
+                                if (!world_map::Pending() && (movement::CollectionTargetCleared() || now >= self.mining_timeout)) {
+                                    self.mining_waiting = false;
+                                    self.next_mine_at = now + 500;
+                                    SetStatus("矿点已破坏，前往下一个");
+                                } else {
+                                    SetStatus("已到达矿点，等待破坏…");
+                                }
+                            }
+                        } else if (self.mining_scanning && now >= self.mining_check_at) {
+                            std::string scan_error;
+                            const int result=movement::MineCollectionStatus(scan_error);
+                            if(result==0) {
+                                self.mining_check_at=now+500;
+                                SetStatus("正在分帧扫描当前世界矿点…");
+                            } else {
+                                self.mining_scanning=false;
+                                if(result>0) {
+                                    self.mining_active=true;self.mining_waiting=true;
+                                    self.mining_timeout=now+20000;self.mining_check_at=now+1500;
+                                    SetStatus("已到达矿点，等待破坏…");
+                                } else {
+                                    self.next_mine_at=now+5000;
+                                    if(self.mining_active) {
+                                        self.mine_exhausted=true;self.mining_active=false;
+                                        if(self.last_spot_valid) {std::string back_error;movement::Teleport(self.last_spot_x,self.last_spot_y,self.last_spot_z,back_error);}
+                                    }
+                                    SetStatus("等待期挖矿失败："+(scan_error.empty()?"没有找到可用矿点":scan_error));
+                                }
+                            }
+                        } else if (!self.mining_scanning && now >= self.next_mine_at) {
+                            if (!self.mine_scanned) {
+                                self.mine_scanned = true;
+                                std::string scan_error;
+                                const bool scanned = game_snapshot::RefreshCollection(*self.api, *self.lua, scan_error);
+                                {
+                                    char line[512]{};
+                                    std::snprintf(line, sizeof(line), "capture: idle mine scan=%s err=%s", scanned ? "ok" : "fail", scan_error.c_str());
+                                    g_log(LogLevel::info, line);
+                                }
+                            }
+                            std::string mine_error;
+                            const bool mine_ok=movement::CollectNextMine(mine_error);
+                            {
+                                char line[512]{};
+                                std::snprintf(line, sizeof(line),
+                                    "capture: idle mine collectNext=%s remaining=%llu err=%s",
+                                    mine_ok ? "ok" : "fail",
+                                    static_cast<unsigned long long>(remaining_ms / 1000), mine_error.c_str());
+                                g_log(LogLevel::info, line);
+                            }
+                            if (mine_ok) {
+                                self.mining_scanning=true;
+                                self.mining_check_at=now+500;
+                                SetStatus("正在分帧扫描当前世界矿点…");
+                            } else {
+                                if (self.mining_active) {
+                                    self.mine_exhausted = true;
+                                    self.mining_active = false;
+                                    if (self.last_spot_valid) {
+                                        std::string back_error;
+                                        movement::Teleport(self.last_spot_x, self.last_spot_y, self.last_spot_z, back_error);
+                                    }
+                                    SetStatus("没有可挖的矿了，返回记录点");
+                                } else {
+                                    SetStatus("等待期挖矿：没有可用矿点或传送不可用");
+                                    self.next_mine_at = now + 5000;
+                                }
+                            }
+                            if (!mine_ok) {
+                                std::string line = "capture: idle mine target unavailable: " + mine_error;
+                                g_log(LogLevel::info, line);
+                            }
+                        }
+                    } else if (self.mining_active || self.mining_waiting || self.mining_scanning) {
+                        movement::CancelMineCollection();self.mining_scanning=false;
+                        g_log(LogLevel::info, "capture: idle mine returning to last spot");
+                        self.mining_active = false;
+                        self.mining_waiting = false;
+                        if (self.last_spot_valid) {
+                            std::string back_error;
+                            movement::Teleport(self.last_spot_x, self.last_spot_y, self.last_spot_z, back_error);
+                        }
+                        SetStatus("挖矿结束，返回最后一个记录点");
+                    }
+                }
+                return;
+            }
+            movement::CancelMineCollection();
+            self.mining_scanning = false;
+            self.wait_until = 0;
+            self.mine_scanned = false;
+            self.mine_exhausted = false;
+            self.mining_active = false;
+            self.mining_waiting = false;
+            self.wait_reported = ~0ull;
+            self.wait_note.clear();
+            self.arrived = false;
+            std::string ignored;
+            Evaluate("return __kibo_capture.resumeSweep()", ignored);
+            self.next_tick = 0;
+            self.phase = "rescan";
+            SetStatus("刷新时间到，开始下一轮名单捕捉");
+        }
         if (now < self.next_retry) return;
         if (now < self.next_tick) return;
         self.next_tick = now + kTickInterval;
@@ -624,6 +1698,7 @@ void Tick() {
         if (self.goto_pending || world_map::Pending()) { self.phase = "travel"; return; }
 
         RefreshPoints(3000);
+        if (self.world_id > 0) { self.wait_world = self.world_id; self.spot_world = self.world_id; }
 
         // 点位为空时自动补扫：0 条点位通常意味着刚进图 / 换图，或还没触发过服务端雷达。
         if (self.point_count == 0 && !self.points_pending && !self.goto_pending) {
@@ -649,7 +1724,7 @@ void Tick() {
             return;
         }
         self.sent_targets = self.targets_text;
-        self.sent_points = self.points_text;
+        self.sent_points = PointInputText();
         self.inputs_sent = true;
         // 看门狗：单次脚本调用超过 2 秒说明扫描/反射把主线程拖住了，自动停用避免整局卡死。
         {
@@ -694,6 +1769,65 @@ void Tick() {
             SetStatus(directive.size() > 7 ? directive.substr(7) : "点位已走完，重新扫描");
             return;
         }
+        if (directive.starts_with("wait|")) {
+            const auto parts = Split(directive, '|');
+            long long seconds{};
+            bool valid = false;
+            if (parts.size() >= 2) {
+                const auto& text = parts[1];
+                const auto parsed = std::from_chars(text.data(), text.data() + text.size(), seconds);
+                valid = parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() && seconds > 0;
+            }
+            if (!valid) { RememberError("待机时长无效"); return; }
+            seconds = std::clamp<long long>(seconds, 1, 7200);
+            self.wait_until = now + static_cast<ULONGLONG>(seconds) * 1000;
+            RememberWaitPosition();
+            self.wait_reported = ~0ull;
+            self.phase = "wait";
+            self.wait_note.clear();
+            self.next_mine_at = 0;
+            self.mining_active = false;
+            self.mining_waiting = false;
+            self.mine_scanned = false;
+            if (parts.size() >= 3 && !parts[2].empty()) {
+                self.wait_note = parts[2];
+                SetStatus(self.wait_note);
+            }
+            return;
+        }
+        if (directive.starts_with("release|")) {
+            g_log(LogLevel::info, "capture: cycle release requested");
+            SetStatus(directive.substr(8));
+            StartTask(self.release_command, 0);
+            return;
+        }
+        if (directive.starts_with("craft|")) {
+            g_log(LogLevel::info, "capture: cycle craft requested");
+            SetStatus(directive.substr(6));
+            StartTask(self.craft_command, 1);
+            return;
+        }
+        if (directive.starts_with("killmode|")) {
+            const auto body = directive.substr(9);
+            const auto split = body.find('|');
+            long long seconds = 0;
+            std::string text = body;
+            if (split != std::string::npos) {
+                std::from_chars(body.data(), body.data() + split, seconds);
+                text = body.substr(split + 1);
+            }
+            self.mode = 6;
+            self.next_tick = 0;
+            self.phase = "rescan";
+            if (seconds > 0) {
+                self.wait_until = now + static_cast<ULONGLONG>(seconds) * 1000;
+                RememberWaitPosition();
+                self.wait_reported = ~0ull;
+                self.wait_note = text;
+            }
+            SetStatus(text.empty() ? "转杀怪模式" : text);
+            return;
+        }
         if (directive.starts_with("busy|")) {
             self.phase = "busy";
             SetStatus(directive.substr(5));
@@ -725,6 +1859,9 @@ bool Stop(std::string& error) {
     try {
         if (!self.api->IsGameThread()) { error = "停止捕捉必须在 Unity 游戏线程"; return false; }
         self.enabled = false;
+        CancelTask();
+        movement::CancelMineCollection();
+        self.mining_scanning=self.mining_active=self.mining_waiting=false;
         self.goto_pending = false;
         self.arrived = false;
         std::string ignored;
@@ -738,6 +1875,7 @@ bool Stop(std::string& error) {
         self.reasons.clear();
         self.initialized = false;
         self.bound = false;
+        self.task_retry=false;self.task_command.clear();
         self.api = nullptr;
         self.lua = nullptr;
         return true;
@@ -778,22 +1916,23 @@ std::string SnapshotJson() {
     std::string text;
     std::string error;
     const auto context = "__kibo_capture.setContext(" + std::to_string(RegistryBallId()) + "," +
-        std::to_string(self.ball_override) + "," + std::to_string(self.world_id) + "," + Quote(self.balls_allowed) + "); ";
-    const auto inputs = !self.inputs_sent || self.sent_points != self.points_text || self.sent_targets != self.targets_text
-        ? "__kibo_capture.setInputs(" + Quote(self.targets_text) + "," + Quote(self.points_text) + ",nil); " : std::string{};
+        std::to_string(self.ball_override) + "," + std::to_string(self.world_id) + "," + Quote(self.balls_allowed) + "," + (self.enabled ? "true" : "false") + "); ";
+    const auto point_input=PointInputText();
+    const auto inputs = !self.inputs_sent || self.sent_points != point_input || self.sent_targets != self.targets_text
+        ? "__kibo_capture.setInputs(" + Quote(self.targets_text) + "," + Quote(point_input) + ",nil); " : std::string{};
     if (!self.lua->Evaluate(context + inputs + "return __kibo_capture.snapshot()", text, error)) {
         Json fallback{{"ready", false}, {"error", error.empty() ? "捕捉快照不可用" : error}};
         self.snapshot = fallback.dump();
         return self.snapshot;
     }
     self.sent_targets = self.targets_text;
-    self.sent_points = self.points_text;
+    self.sent_points = PointInputText();
     self.inputs_sent = true;
     try {
         auto document = Json::parse(text);
         document["ready"] = true;
         document["enabled"] = self.enabled;
-        document["mode"] = self.mode == 1 ? "map" : (self.mode == 2 ? "dex" : "near");
+        document["mode"] = self.mode == 1 ? "map" : (self.mode == 2 ? "dex" : (self.mode == 4 ? "list" : (self.mode == 5 ? "spot" : (self.mode == 6 ? "kill" : "near"))));
         document["phase"] = self.phase;
         document["status"] = self.status;
         document["error"] = self.error;
@@ -812,6 +1951,34 @@ std::string SnapshotJson() {
         document["autoEnter"] = self.auto_enter;
         document["skipBoss"] = self.skip_boss;
         document["pointOnce"] = self.point_once;
+        document["respawnSeconds"] = self.respawn_seconds;
+        document["verifyCapture"] = self.verify_capture;
+        document["spotRadius"] = self.spot_radius;
+        document["spotStagger"] = self.spot_stagger;
+        document["spotAttempts"] = self.spot_attempts;
+        document["spotBatch"] = self.spot_batch;
+        try {
+            auto& spawns = SpotWorldNode(self.spot_world)["spawns"];
+            document["spotSpawns"] = static_cast<std::int64_t>(spawns.size());
+            Json list = Json::array();
+            int index = 0;
+            for (const auto& point : spawns) {
+                if (!point.is_object() || list.size() >= 200) continue;
+                list.push_back(Json{{"index", index}, {"x", point.value("x", 0.0)}, {"z", point.value("z", 0.0)}});
+                ++index;
+            }
+            document["spotList"] = std::move(list);
+        } catch (...) {}
+        try {
+            auto& worlds = WaitsDoc()["worlds"];
+            const auto found = worlds.find(std::to_string(WaitWorldId()));
+            const bool has = found != worlds.end() && found->is_object();
+            document["waitPoint"] = has;
+            if (has) { document["waitX"] = found->value("x", 0.0); document["waitZ"] = found->value("z", 0.0); }
+        } catch (...) {}
+        document["waitNote"] = self.wait_note;
+        document["waitRemain"] = (self.wait_until && now < self.wait_until)
+            ? static_cast<double>(self.wait_until - now) / 1000.0 : 0.0;
         document["ballsAllowed"] = self.balls_allowed;
         document["pointsError"] = self.points_error;
         document["pointsTotal"] = self.point_total;
@@ -820,6 +1987,19 @@ std::string SnapshotJson() {
         Json wanted = Json::array();
         for (const auto& name : self.targets) wanted.push_back(name);
         document["wanted"] = std::move(wanted);
+        // Mirror the script's new log lines into kibo.log (newest last), then remember them.
+        if (const auto logs = document.find("log"); logs != document.end() && logs->is_array()) {
+            std::vector<std::string> fresh;
+            for (const auto& entry : *logs) {
+                if (!entry.is_string() || fresh.size() >= 8) break;
+                auto line = entry.get<std::string>();
+                if (std::find(self.forwarded_log.begin(), self.forwarded_log.end(), line) != self.forwarded_log.end()) break;
+                fresh.push_back(std::move(line));
+            }
+            for (auto it = fresh.rbegin(); it != fresh.rend(); ++it) g_log(LogLevel::info, "capture: " + *it);
+            for (auto& line : fresh) self.forwarded_log.push_back(std::move(line));
+            while (self.forwarded_log.size() > 64) self.forwarded_log.pop_front();
+        }
         self.snapshot = document.dump();
     } catch (const std::exception& exception) {
         Json fallback{{"ready", false}, {"error", std::string("捕捉快照解析失败: ") + exception.what()}};

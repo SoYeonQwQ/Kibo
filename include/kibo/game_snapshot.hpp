@@ -1,5 +1,6 @@
 #pragma once
 #include <nlohmann/json.hpp>
+#include <map>
 #include <string>
 
 namespace kibo { class Il2cpp; class LuaBridge; }
@@ -14,6 +15,12 @@ nlohmann::json CaptureCollection(Il2cpp& api, const LuaBridge& lua);
 nlohmann::json ReadMapCursor(Il2cpp& api);
 bool ReadPetCatalog(const LuaBridge& lua, int id, int& count, std::string& error);
 void Reset();
+void RefreshExplorationSnapshot() noexcept;
+void SelectExplorationMap(int scene_id) noexcept;
+void SelectExplorationMetric(int metric) noexcept;
+void BindLuaBridge(Il2cpp& api, const LuaBridge& lua);
+// Missing entries are unknown. Keys are world-map object IDs for this world.
+std::map<int, bool> ReadTransferUnlocks(Il2cpp& api, int world_id);
 // Original collection scan: refresh native rows and start kind-2 radar with
 // auto-teleport explicitly disabled. Binds returned jobs to this world/request.
 bool RefreshCollection(Il2cpp& api, const LuaBridge& lua, std::string& error);

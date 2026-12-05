@@ -44,9 +44,17 @@ local WEAKEN_INTERVAL = 0.45          -- 打残间隔
 local MAX_WEAKEN_HITS = 24
 local CAPTURE_KEEP_LOG = 6
 
+local clock_offset = 0
+
 local function now()
   local ok, v = pcall(function() return tonumber(CS.UnityEngine.Time.realtimeSinceStartup) end)
-  return ok and v or 0
+  v = ok and v or 0
+  return v - clock_offset
+end
+
+function S.addClockOffset(seconds)
+  clock_offset = clock_offset + (tonumber(seconds) or 0)
+  return "ok"
 end
 
 local function finite(v)
@@ -213,12 +221,45 @@ local function monsterName(d)
 end
 
 -- 候选是否还能用：visited 永久排除；tpDone 只排除“又要瞬移过去”的重复传送。
+local SPECIAL_BITS = {["异色"] = 1, ["闪光"] = 2, ["闪光异色"] = 3, ["星彩"] = 4, ["闪光星彩"] = 5}
+
 local function entityBlocked(row)
   if not row or not row.uuid then return false end
   local key = "e" .. tostring(row.uuid)
   if S.visited[key] then return true end
+  if S.skipSpecial and S.skipMarks and S.skipMarks[key] then
+    return true   -- 本会话被“只记录”标记过的特殊个体：不抓、不杀、不传送
+  end
   if S.tpDone and S.tpDone[key] and (row.distance or 0) > ARRIVE_RADIUS then return true end
   return false
+end
+
+-- 特殊类型 → 位（与 SpecialTypeParam 对齐：1 异色 / 2 闪光 / 3 闪光异色 / 4 星彩 / 5 闪光星彩）
+
+local function specialSkipped(row)
+  if not S.skipSpecial or not row or not row.special then return false end
+  local bit = SPECIAL_BITS[row.special]
+  if not bit then return false end
+  if not S.specialMask or S.specialMask <= 0 then return true end
+  return (S.specialMask % (2 ^ bit)) >= (2 ^ (bit - 1))
+end
+
+local function recordManual(row)
+  S.manual = S.manual or {}
+  local seen = false
+  for _, item in ipairs(S.manual) do
+    if item.id == row.entity_id then seen = true; break end
+  end
+  if seen then return end
+  table.insert(S.manual, 1, {
+    t = os and os.date and os.date("%H:%M:%S") or "--:--:--",
+    name = row.name or "?",
+    kind = row.special or "特殊",
+    x = row.x or 0, z = row.z or 0,
+    id = row.entity_id or 0,
+  })
+  while #S.manual > 50 do table.remove(S.manual) end
+  note(string.format("记录特殊个体：%s【%s】", tostring(row.name or ""), tostring(row.special or "")))
 end
 
 -- 指定的奇波名字（为空表示不限制）
@@ -272,6 +313,17 @@ local function specialKind(d)
   if special > 0 then return "特殊" end
   if flash then return "闪光" end
   return nil
+end
+
+-- 与杀戮光环(aura.lua)一致的敌对判定：怪物且阵营是 Monster/Monster2
+local function isHostileMonster(d)
+  local ok, BW = pcall(bigWorld)
+  if not ok or not BW then return false end
+  local kinds, camps = BW.EEntityType, BW.ECampType
+  if not kinds or not camps then return false end
+  local monster = d.entityType == kinds.Monster or d.entityType == kinds.KiBoMonster or d.entityType == kinds.KiBoBoss
+  local hostile = d.campType == camps.Monster or d.campType == camps.Monster2
+  return monster and hostile
 end
 
 local function isMonsterData(d)
@@ -530,6 +582,7 @@ local function rowFromHandle(handle, origin, trusted)
     special, catchable, boss = flags.special, flags.catchable, flags.boss
   else
     special = specialKind(d) or starKind(name) or (S.forcedSpecial and S.forcedSpecial[id])
+    hostile = isHostileMonster(d)
     catchable = tryCatchable(handle, entityManager().ControllingHeroEntity)
     boss = isBossData(d)
     S.flagsCache[id] = {special = special, catchable = catchable, boss = boss, at = tNow}
@@ -552,6 +605,7 @@ local function rowFromHandle(handle, origin, trusted)
     pet_id = petId,
     boss = boss,
     special = special,
+    hostile = hostile,
     catchable = catchable,
     dex = count,
     dex_source = countSource,
@@ -613,9 +667,6 @@ local function scanNear(radius)
         local row = rowFromHandle(list[i], origin, trusted)
         if row and row.distance <= radius and not job.seen[row.entity_id] then
           job.seen[row.entity_id] = true
-          if row.dex == nil and row.pet_id and row.pet_id > 0 then
-            row.dex, row.dex_source = dexCount(row.pet_id, list[i])
-          end
           rows[#rows + 1] = row
         end
       end
@@ -624,6 +675,32 @@ local function scanNear(radius)
   table.sort(rows, function(a, b) return a.distance < b.distance end)
   if job.index < count then
     return cached.rows or rows, nil
+  end
+  -- 图鉴次数：最近 10 个无条件查询；更远的只有在“搜索/到达半径”内才查，
+  -- 其余留空（列表显示 ?），避免对整屏实体做托管查询。
+  -- 只记录不抓的特殊个体：在扫描阶段就记录并跳过，否则它们永远不会被选中、
+  -- 也就永远记录不到。
+  if S.skipSpecial then
+    for _, row in ipairs(rows) do
+      if specialSkipped(row) then
+        recordManual(row)
+        if row.uuid then
+          S.skipMarks = S.skipMarks or {}
+          S.skipMarks["e" .. tostring(row.uuid)] = true
+        end
+      end
+    end
+  end
+
+  local radiusLimit = S.radius or 30
+  for index, row in ipairs(rows) do
+    if index > 10 and (row.distance or 0) > radiusLimit then
+      row.dex, row.dex_source = nil, "trimmed"
+    elseif row.dex == nil and row.pet_id and row.pet_id > 0 then
+      local handle
+      pcall(function() handle = entityManager().GetEntity(row.entity_id) end)
+      row.dex, row.dex_source = dexCount(row.pet_id, handle)
+    end
   end
   S.scanCache = {at=now(), radius=radius, rows=rows, world=city}
   S.scanJob = nil
@@ -660,13 +737,17 @@ end
 local function parsePoints(text)
   local rows = {}
   for line in tostring(text or ""):gmatch("[^\n]+") do
-    local name, x, y, z, id, source = line:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$")
+    local name, x, y, z, id, source, pet, kind = line:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$")
+    if not name then
+      name, x, y, z, id, source = line:match("^([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)|([^|]*)$")
+    end
     if name and #name > 0 then
       local px, py, pz = tonumber(x), tonumber(y), tonumber(z)
       if px and py and pz and finite(px) and finite(py) and finite(pz) then
         rows[#rows + 1] = {
           name = name, x = px, y = py, z = pz,
           object_id = tonumber(id) or 0, source = source or "",
+          pet = tonumber(pet) or 0, kind = kind or "",
         }
       end
     end
@@ -696,10 +777,10 @@ local function pickPoint(wanted, origin, minDistance, staticOnly)
         if minDistance and row.distance < minDistance then match = false end
         local isLive = (row.source == "live_entity") or (tonumber(row.object_id) or 0) < 0
         if staticOnly and isLive then match = false end
-        if isLive then
+        if match and isLive then
           liveCount = liveCount + 1
           if not liveDistance or row.distance < liveDistance then liveBest, liveDistance = row, row.distance end
-        else
+        elseif match then
           staticCount = staticCount + 1
           if not staticDistance or row.distance < staticDistance then staticBest, staticDistance = row, row.distance end
         end
@@ -797,26 +878,24 @@ end
 local function killStep()
   local job = S.killing
   if not job then return nil end
-  if job.tries >= 30 then S.killing = nil; return "dead" end
+  if job.tries >= 30 then return "giveup" end
   local handle
   pcall(function() handle = entityManager().GetEntity(job.entity_id) end)
-  if not handle then S.killing = nil; return "dead" end
+  if not handle then return "gone" end
   local _, d = entityOf(handle)
-  if not d then S.killing = nil; return "dead" end
+  if not d then return "gone" end
   if specialKind(d) or starKind(job.name) then
-    S.killing = nil          -- 特殊个体永不秒杀
     return "skipped"
   end
   local hp = 0
   pcall(function() hp = tonumber(d.aliveProperty.hp) or 0 end)
-  if hp <= 0 then S.killing = nil; return "dead" end
+  if hp <= 0 then return "killed" end
   job.tries = job.tries + 1
   local me = entityManager().ControllingHeroEntity
   local ok, err = pcall(hitOnce, handle, me, d, S.refl)
   if not ok then
     S.killError = tostring(err)
     note("秒杀失败：" .. tostring(err))
-    S.killing = nil
     return "failed"
   end
   if job.tries % 5 == 0 then
@@ -877,9 +956,10 @@ local function itemName(_)
 end
 
 -- 清点背包里的星结卡：先读背包容器，退化到按已知 ID 区间逐个查询。
-local function pushBall(list, id, count)
+local function pushBall(list, id, count, force)
   id, count = tonumber(id) or 0, tonumber(count) or 0
-  if id <= 0 or count <= 0 then return end
+  if id <= 0 then return end
+  if count <= 0 and not force then return end
   for _, row in ipairs(list) do
     if row.id == id then
       if count > row.count then row.count = count end
@@ -888,6 +968,9 @@ local function pushBall(list, id, count)
   end
   list[#list + 1] = {id = id, count = count, name = itemName(id)}
 end
+
+-- 固定要列出来的星结卡（即使背包里数量为 0）
+local EXTRA_CARD_IDS = {1000091}
 
 local function ballInventory()
   S.ballCache = S.ballCache or {}
@@ -927,7 +1010,10 @@ local function ballInventory()
       else
         -- 先查已知区间（每会话只查一次，结果缓存）；卡名查询已停用，不会再触发弹窗。
         local ids, seenIds = {}, {}
-        for id = 1000001, 1000032 do ids[#ids + 1] = id; seenIds[id] = true end
+        for id = 1000001, 1000100 do ids[#ids + 1] = id; seenIds[id] = true end
+        for _, id in ipairs(EXTRA_CARD_IDS) do
+          if not seenIds[id] then seenIds[id] = true; ids[#ids + 1] = id end
+        end
         for id in pairs(S.allowBalls or {}) do
           if not seenIds[id] then seenIds[id] = true; ids[#ids + 1] = id end
         end
@@ -938,8 +1024,10 @@ local function ballInventory()
         for _, id in ipairs(ids) do
           local n = 0
           pcall(function() n = tonumber(bag:getItemNumByItemId(id)) or 0 end)
-          if n > 0 then
-            pushBall(list, id, n)
+          local forced = false
+          for _, extra in ipairs(EXTRA_CARD_IDS) do if extra == id then forced = true; break end end
+          if n > 0 or forced then
+            pushBall(list, id, n, forced)
             S.cardProbe[#S.cardProbe + 1] = {id = id, count = n, name = ""}
           end
         end
@@ -954,6 +1042,17 @@ end
 
 -- 捕捉成功率：不同客户端方法名不同，逐个尝试；返回百分比或 nil
 
+-- 只对“闪光类”目标可用的星结卡（闪彩卡 1000091 等）
+local FLASH_ONLY_CARDS = {[1000091] = true}
+
+local function cardUsableFor(id, target, forDisplay)
+  if not FLASH_ONLY_CARDS[id] then return true end
+  if forDisplay then return true end
+  if not target then return false end
+  local kind = tostring(target.special or "")
+  return kind:find("闪光", 1, true) ~= nil
+end
+
 -- 选卡：手动指定 > 游戏当前选中 > 注册表里上次使用的卡
 local function ballAllowed(id)
   if S.allowAllBalls then return true end
@@ -961,24 +1060,30 @@ local function ballAllowed(id)
 end
 
 -- 选卡顺序：手动（且被允许）→ 游戏当前（且被允许）→ 允许列表里数量最多的 → 注册表兜底
-local function pickBall()
+local function pickBall(target, forDisplay)
   local override = tonumber(S.ballOverride) or 0
-  if override > 0 and ballAllowed(override) then return override, "manual" end
+  if override > 0 and ballAllowed(override) and cardUsableFor(override, target, forDisplay) then
+    return override, "manual"
+  end
   local mgr = catchManager()
   if mgr then
     local current = 0
     pcall(function() current = tonumber(mgr:GetCurrentCatchBallId()) or 0 end)
-    if current > 0 and ballAllowed(current) then return current, "current" end
+    if current > 0 and ballAllowed(current) and cardUsableFor(current, target, forDisplay) then
+      return current, "current"
+    end
   end
   local best, bestCount
   for _, row in ipairs(ballInventory()) do
-    if ballAllowed(row.id) then
+    if ballAllowed(row.id) and row.count > 0 and cardUsableFor(row.id, target, forDisplay) then
       if not bestCount or row.count > bestCount then best, bestCount = row.id, row.count end
     end
   end
   if best then return best, "allowed" end
   local fallback = tonumber(S.ballFallback) or 0
-  if fallback > 0 and ballAllowed(fallback) then return fallback, "registry" end
+  if fallback > 0 and ballAllowed(fallback) and cardUsableFor(fallback, target, forDisplay) then
+    return fallback, "registry"
+  end
   return 0, "blocked"
 end
 
@@ -1030,7 +1135,7 @@ local function beginCapture(row, waitSeconds)
   end
   local mgr = catchManager()
   if not mgr then return false, "星结管理器不可用" end
-  local ball, ballSource = pickBall()
+  local ball, ballSource = pickBall(row)
   if not ball or ball <= 0 then
     if S.allowAllBalls == false then
       return false, "没有可用的星结卡（允许列表里数量都是 0，或手动卡不在允许列表）"
@@ -1065,6 +1170,7 @@ local function beginCapture(row, waitSeconds)
 
   S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
   S.stats.attempt = (S.stats.attempt or 0) + 1
+  note(string.format("尝试捕捉 %s dex=%s 距离=%.1fm", tostring(row.name or "?"), tostring(row.dex), tonumber(row.distance) or 0))
   local freshBefore = dexCount(tonumber(row.pet_id) or 0, handleOf(row))
   cap.dex_before = freshBefore or tonumber(row.dex) or 0
   cap.ball_name = itemName(ball)
@@ -1242,6 +1348,27 @@ local function pickUnfilled(radius, dexLimit, allowUnknown)
   return best
 end
 
+-- 点位自带 petId：只有图鉴还没满 5 只的物种才值得传过去。返回 nil 表示这批点位
+-- 没有 petId（旧数据），调用方退回原来的“盲传任意点位”。
+local function unfilledPointNames(dexLimit)
+  local names, known, seen = {}, false, {}
+  for _, row in ipairs(S.points or {}) do
+    local pet = tonumber(row.pet) or 0
+    -- A habitat marker names the species that live around it but holds no creature on arrival.
+    local habitat = tostring(row.kind or "") == "KiboArea"
+    if pet > 0 and not habitat then
+      known = true
+      local count = dexCount(pet)
+      if (count == nil or count < dexLimit) and row.name and #row.name > 0 and not seen[row.name] then
+        seen[row.name] = true
+        names[#names + 1] = row.name
+      end
+    end
+  end
+  if not known then return nil end
+  return names
+end
+
 local function pickNear(radius, dexLimit, allowUnknown, weakenBoss)
   local rows, err = scanNear(radius)
   if err then return nil, err end
@@ -1313,9 +1440,557 @@ local function pickSpawn(targets, origin)
   return nil, nil, rows
 end
 
+
+-- ===== 记录点模式：到点等加载 + 错峰批量投掷 =====
+local function spotStops(points)
+  local stops = {}
+  for _, p in ipairs(points or {}) do
+    local last = stops[#stops]
+    if last and distance(last, p) <= 6 then
+      -- 离上一个点太近：合并成一个点，保留顺序
+    else
+      stops[#stops + 1] = {x = p.x, y = p.y, z = p.z}
+    end
+  end
+  return stops
+end
+
+local function cancelSpotJobs()
+  if S.spotRound then
+    for _, job in ipairs(S.spotRound.jobs or {}) do job.stage = "cancelled" end
+    S.spotRound.jobs = {}
+    S.spotRound.rescanning = nil
+  end
+end
+
+local function setWorld(worldNow)
+  if worldNow <= 0 or S.world == worldNow then return end
+  cancelSpotJobs()
+  S.spotRound = nil
+  S.visited = {}
+  S.flagsCache = {}
+  S.nearMark = {}
+  S.tpDone = {}
+  S.tpLog = {}
+  S.failCount = {}
+  S.dexCache = {}
+  S.scanCache = {}
+  S.scanJob = nil
+  S.killQueue = {}
+  S.skipMarks = {}
+  S.snapCache = {}
+  S.uiRows = nil
+  S.target = nil
+  S.phase = "idle"
+  S.arrived_at = nil
+  S.world = worldNow
+end
+
+local function spotSubmitJob(job)
+  local ids, idError = protoIds()
+  if not ids then job.stage = "failed"; job.error = idError or "协议表不可用"; return end
+  if ids.CSProtoCatchPetCard ~= 11223 or ids.CSProtoCatchPet ~= 10714 or ids.CSProtoCatchPetPlayOver ~= 11224 then
+    job.stage = "failed"; job.error = "星结协议版本不匹配"; return
+  end
+  local ball = pickBall(job)
+  if not ball or ball <= 0 then job.stage = "failed"; job.error = "没有可用的星结卡"; return end
+  local bag = world() and world().BagMgr
+  if bag then
+    local have = 0
+    pcall(function() have = tonumber(bag:getItemNumByItemId(ball)) or 0 end)
+    if have <= 0 then job.stage = "failed"; job.error = "当前星结道具数量不足"; return end
+  end
+  local uuid = tonumber(job.uuid)
+  if not uuid or math.type(uuid) ~= "integer" or tostring(uuid) ~= job.uuid then
+    job.stage = "failed"; job.error = "目标 UUID 无法转换"; return
+  end
+  local waitSeconds = bounded(S.waitSeconds or 12, 12, 1, 30)
+  job.ball = ball
+  job.ball_name = itemName(ball)
+  do
+    local store = GG("L_PetStore")
+    if store then
+      local okCheck, canAdd = pcall(function() return store:checkPetBoxCanAdd() end)
+      if okCheck and canAdd == false then note("奇波仓库可能已满，仍尝试提交") end
+    end
+  end
+  job.stage = "card"
+  job.deadline = now() + waitSeconds
+  S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
+  S.stats.attempt = (S.stats.attempt or 0) + 1
+  send(ids.CSProtoCatchPetCard, "申请星结卡", {client_param = uuid, item_id = ball, is_create = true},
+    function(rsp, code)
+      if job.stage ~= "card" then return end
+      local c = tonumber(code) or 0
+      if c ~= 0 then job.stage = "failed"; job.error = "申请星结卡被拒绝（" .. c .. "）"; return end
+      if type(rsp) ~= "table" then job.stage = "failed"; job.error = "申请星结卡回包为空"; return end
+      local key = tonumber(rsp.catch_key)
+      if not key or key <= 0 then job.stage = "failed"; job.error = "服务器未返回星结卡凭据"; return end
+      job.key = key
+      job.stage = "pet"
+      job.deadline = now() + waitSeconds
+      local em = entityManager()
+      local h = em.GetEntity(job.entity_id)
+      local _, d = entityOf(h)
+      if not d or tostring(d.UUID) ~= job.uuid then
+        job.stage = "failed"; job.error = "目标已离开"; return
+      end
+      local p = d:GetPosition()
+      send(ids.CSProtoCatchPet, "提交星结捕获", {
+        tar_id = uuid, item_id = ball, catch_key = key,
+        day_weather = tonumber(CS.System.Convert.ToInt32(
+          CS.Lens.Gameplay.Modules.Azur.GameTime.GetServerPeriod())) or 0,
+        position = {x = tonumber(p.x), y = tonumber(p.y), z = tonumber(p.z)},
+      }, function(rsp2, code2)
+        if job.stage ~= "pet" then return end
+        local c2 = tonumber(code2) or 0
+        if c2 ~= 0 then job.stage = "failed"; job.error = "提交星结被拒绝（" .. c2 .. "）"; return end
+        job.server_success = type(rsp2) == "table" and rsp2.success == true
+        job.stage = "over"
+        job.deadline = now() + waitSeconds
+        send(ids.CSProtoCatchPetPlayOver, "确认星结结算", {
+          tar_id = uuid, day_weather = tonumber(CS.System.Convert.ToInt32(
+            CS.Lens.Gameplay.Modules.Azur.GameTime.GetServerPeriod())) or 0,
+        }, function(_, code3)
+          if job.stage ~= "over" then return end
+          local c3 = tonumber(code3) or 0
+          job.stage = "done"
+          job.ok = (c3 == 0) and job.server_success
+          if not job.ok then job.error = c3 ~= 0 and ("结算确认被拒绝（" .. c3 .. "）") or "星结未成功" end
+        end)
+      end)
+    end)
+end
+
+local function spotJobVerify(job)
+  local handle
+  pcall(function() handle = entityManager().GetEntity(job.entity_id) end)
+  local _, d = entityOf(handle)
+  local stillThere = d ~= nil and tostring(d.UUID) == job.uuid
+  local hp = 0
+  if d then pcall(function() hp = tonumber(d.aliveProperty.hp) or 0 end) end
+  if (not stillThere) or hp <= 0 then return true end
+  local before = tonumber(job.dex_before) or 0
+  if job.pet_id and tonumber(job.pet_id) and tonumber(job.pet_id) > 0 and before > 0 then
+    S.dexCache = S.dexCache or {}
+    S.dexCache["p" .. tostring(job.pet_id)] = nil
+    local counted = dexCount(tonumber(job.pet_id), handle)
+    if counted and counted > before then return true end
+  end
+  return false
+end
+
+local function spotResolveJob(R, job)
+  local key = job.uuid
+  S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
+  do
+    local before = tonumber(job.dex_before) or 0
+    local caught = job.stage == "caught"
+    S.history = S.history or {}
+    table.insert(S.history, 1, {
+      t = os and os.date and os.date("%H:%M:%S") or "--:--:--",
+      name = tostring(job.name or ""),
+      before = before,
+      after = caught and (before + 1) or before,
+      ok = caught,
+      ball = job.ball or 0,
+      ballName = job.ball_name or "",
+      special = job.special,
+    })
+    while #S.history > 50 do table.remove(S.history) end
+  end
+  if job.stage == "caught" then
+    R.caught[key] = true
+    R.attempts[key] = nil
+    S.stats.ok = (S.stats.ok or 0) + 1
+    S.dexCache = {}
+    note(string.format("抓到 %s（第 %d 个点）", tostring(job.name or ""), R.index or 0))
+  else
+    local attempts = (R.attempts[key] or 0) + 1
+    R.attempts[key] = attempts
+    S.stats.fail = (S.stats.fail or 0) + 1
+    S.stats.last = tostring(job.error or "星结失败")
+    if job.special then
+      note(string.format("%s 是闪光奇波，第 %d 次失败（%s），继续抓", tostring(job.name or ""), attempts, tostring(job.error or "")))
+    elseif attempts >= (S.spotAttempts or 10) then
+      R.givenUp[key] = true
+      if job.entity_id then
+        S.killing = {entity_id = job.entity_id, name = job.name, tries = 0, hp0 = 0}
+        note(string.format("%s 连续 %d 次没抓到，改为击杀", tostring(job.name or ""), attempts))
+      else
+        note(string.format("%s 连续 %d 次没抓到，本轮放弃", tostring(job.name or ""), attempts))
+      end
+    else
+      note(string.format("%s 第 %d 次失败（%s），继续补投", tostring(job.name or ""), attempts, tostring(job.error or "")))
+    end
+  end
+end
+
+local function spotJobsTick(R)
+  local jobs = R.jobs
+  if not jobs or #jobs == 0 then return end
+  local t = now()
+  for i = #jobs, 1, -1 do
+    local job = jobs[i]
+    if job.stage == "card" or job.stage == "pet" or job.stage == "over" then
+      if t >= (job.deadline or 0) then job.stage = "failed"; job.error = "星结协议等待超时" end
+    elseif job.stage == "done" then
+      if job.ok then
+        if S.verifyCapture then
+          job.stage = "verify"; job.verify_until = t + 8
+        else
+          job.stage = "caught"
+        end
+      else
+        job.stage = "failed"; job.error = job.error or "星结未成功"
+      end
+    elseif job.stage == "verify" then
+      if spotJobVerify(job) then
+        job.stage = "caught"
+      elseif t >= (job.verify_until or 0) then
+        job.stage = "failed"; job.error = "未确认抓到（图鉴没加、实体还在）"
+      end
+    end
+    if job.stage == "caught" or job.stage == "failed" then
+      table.remove(jobs, i)
+      spotResolveJob(R, job)
+    end
+  end
+end
+
+local function spotEnqueue(R, row)
+  local key = tostring(row.uuid)
+  if not key or R.caught[key] or R.givenUp[key] then return end
+  for _, job in ipairs(R.jobs or {}) do if job.uuid == key then return end end
+  local job = { uuid = key, entity_id = row.entity_id, name = row.name or "", stage = "queued",
+                pet_id = row.pet_id, special = row.special, dex_before = tonumber(row.dex) or 0 }
+  pcall(function()
+    local counted = dexCount(tonumber(row.pet_id) or 0, handleOf(row))
+    if counted then job.dex_before = counted end
+  end)
+  R.jobs[#R.jobs + 1] = job
+end
+
+local function petBoxCount()
+  local store = GG("L_PetStore")
+  if not store then return 0 end
+  local ok, list = pcall(function() return store:getPetList() end)
+  if not ok or type(list) ~= "table" then return 0 end
+  local count = 0
+  for _ in pairs(list) do count = count + 1 end
+  return count
+end
+
+local function catchCardCount()
+  local ball = pickBall()
+  local w = world()
+  if not ball or ball <= 0 or not w or not w.BagMgr then return 0 end
+  local ok, value = pcall(function() return w.BagMgr:getItemNumByItemId(ball) end)
+  if not ok then return 0 end
+  return tonumber(value) or 0
+end
+
+local function spotNextStop(R)
+  R.index = R.index + 1
+  R.jobs = {}
+  R.phase = "travel"
+  R.retried = false
+  S.scanJob, S.scanCache = nil, {}
+  if R.index > #R.stops then
+    if not S.cycleInit then
+      S.cycleInit = true
+      S.cycleDelayUntil = now() + 2.0
+    end
+    if now() < (S.cycleDelayUntil or 0) then
+      return string.format("busy|等待 %.1fs 后处理放生/制作", (S.cycleDelayUntil or now()) - now())
+    end
+    local threshold = S.releaseThreshold or 550
+    local card_threshold = S.craftThreshold or 200
+    if S.killMode then
+      if S.autoCraft and not S.cycleCraftDone then
+        S.cycleCraftDone = true
+        local cards = catchCardCount()
+        if cards < card_threshold then
+          note(string.format("杀怪模式：星结卡 %d 张，低于 %d，先制作", cards, card_threshold))
+          return string.format("craft|星结卡 %d 张，低于 %d，开始制作", cards, card_threshold)
+        end
+      end
+    elseif S.killOnFull then
+      local count = petBoxCount()
+      if count >= threshold then
+        if S.autoCraft and not S.cycleCraftDone then
+          S.cycleCraftDone = true
+          local cards = catchCardCount()
+          if cards < card_threshold then
+            note(string.format("星结卡 %d 张，低于 %d，先制作", cards, card_threshold))
+            return string.format("craft|星结卡 %d 张，低于 %d，开始制作", cards, card_threshold)
+          end
+        end
+        S.cycleReleaseDone = nil
+        S.cycleCraftDone = nil
+        local seconds = math.floor((R.t0 or now()) + (S.respawnSeconds or 600) - now())
+        S.spotRound = nil
+        return string.format("killmode|%d|奇波数量 %d 只，达到 %d，本轮结束后转杀怪模式",
+          math.max(0, seconds), count, threshold)
+      end
+      if S.autoCraft and not S.cycleCraftDone then
+        S.cycleCraftDone = true
+        local cards = catchCardCount()
+        if cards < card_threshold then
+          note(string.format("星结卡 %d 张，低于 %d，先制作", cards, card_threshold))
+          return string.format("craft|星结卡 %d 张，低于 %d，开始制作", cards, card_threshold)
+        end
+      end
+    else
+      if not S.cycleReleaseDone then
+        S.cycleReleaseDone = true
+        local count = petBoxCount()
+        if S.autoRelease and count >= threshold then
+          note(string.format("奇波小屋 %d 只，超过 %d，先放生", count, threshold))
+          return string.format("release|奇波小屋 %d 只，超过 %d，开始放生", count, threshold)
+        end
+      end
+      if S.autoCraft and not S.cycleCraftDone then
+        S.cycleCraftDone = true
+        local cards = catchCardCount()
+        if cards < card_threshold then
+          note(string.format("星结卡 %d 张，低于 %d，先制作", cards, card_threshold))
+          return string.format("craft|星结卡 %d 张，低于 %d，开始制作", cards, card_threshold)
+        end
+      end
+    end
+    S.cycleReleaseDone = nil
+    S.cycleCraftDone = nil
+    S.cycleInit = nil
+    local seconds = math.floor((R.t0 or now()) + (S.respawnSeconds or 600) - now())
+    S.spotRound = nil
+    if seconds > 0 then
+      return string.format("wait|%d|记录点：本轮 %d 个点完成，原地待机等待刷新", seconds, #R.stops)
+    end
+    return "rescan|记录点：本轮完成，立即开始下一轮"
+  end
+  return string.format("busy|前往第 %d 个点", R.index)
+end
+
+function S.recordSpecialCreature(candidate)
+  S.specialRecords = S.specialRecords or {}
+  local key = tostring(candidate.uuid)
+  for _, row in ipairs(S.specialRecords) do
+    if row.key == key then return end
+  end
+  S.specialRecords[#S.specialRecords + 1] = {
+    key = key,
+    name = tostring(candidate.name or ""),
+    kind = tostring(candidate.special or ""),
+    x = candidate.x, y = candidate.y, z = candidate.z,
+    at = now(),
+  }
+  note(string.format("记录特殊个体：%s（%s）", tostring(candidate.name or ""), tostring(candidate.special or "")))
+end
+
+function S.exportSpecialRecords()
+  local lines = {}
+  for _, row in ipairs(S.specialRecords or {}) do
+    lines[#lines + 1] = string.format("%s|%s|%.1f|%.1f|%.1f", row.name, row.kind, row.x or 0, row.y or 0, row.z or 0)
+  end
+  return table.concat(lines, "\n")
+end
+
+function S.clearSpecialRecords()
+  S.specialRecords = {}
+  return "ok"
+end
+
+local function spotTick(origin, nameList)
+  local points = S.spotPoints or {}
+  if #points == 0 then return "idle|记录点模式：还没有记录点，走到刷新点按 F7 记录" end
+  if #nameList == 0 and not S.killMode then return "idle|记录点模式：请先添加要抓的奇波名称" end
+  local t = now()
+  if S.killing then
+    local state = nil
+    for _ = 1, math.max(1, math.min(10, S.killHits or 3)) do
+      state = killStep()
+      if state ~= "hitting" or not S.killing then break end
+    end
+    if state == "hitting" then
+      return string.format("busy|击杀 %s（第 %d 次）", S.killing.name or "", S.killing.tries)
+    end
+    local finished = S.killing and S.killing.name or ""
+    S.killing = nil
+    if state == "killed" then
+      S.killCount = (S.killCount or 0) + 1
+      if finished ~= "" then note("已击杀：" .. finished .. "（累计 " .. tostring(S.killCount) .. "）") end
+    elseif state == "gone" then
+      S.killGone = (S.killGone or 0) + 1
+      if finished ~= "" then note("目标消失：" .. finished .. "（消失 " .. tostring(S.killGone) .. "）") end
+    elseif state == "giveup" then
+      S.killGiveUp = (S.killGiveUp or 0) + 1
+      if finished ~= "" then note("放弃击杀：" .. finished .. "（放弃 " .. tostring(S.killGiveUp) .. "）") end
+    end
+    if not S.killing and S.killQueue and #S.killQueue > 0 then
+      S.killing = table.remove(S.killQueue, 1)
+      return string.format("busy|击杀 %s", tostring(S.killing.name or ""))
+    end
+  end
+  local R = S.spotRound
+  if not R then
+    R = { stops = spotStops(points), index = 0, phase = "travel", t0 = 0,
+          caught = {}, givenUp = {}, attempts = {}, jobs = {}, retried = false }
+    S.spotRound = R
+  end
+  spotJobsTick(R)
+  if R.phase == "travel" then
+    if R.index == 0 then R.index = 1 end
+    local stop = R.stops[R.index]
+    if not stop then return spotNextStop(R) end
+    if distance(origin, stop) <= ARRIVE_RADIUS then
+      if (R.t0 or 0) <= 0 then R.t0 = t end
+      R.phase = "settle"
+      R.settleUntil = t + (S.spotSettleSeconds or 10)
+      R.retried = false
+      S.scanJob, S.scanCache = nil, {}
+      return string.format("busy|到达第 %d 个点，等待奇波加载", R.index)
+    end
+    if R.retried then
+      note(string.format("第 %d 个点两次传送都没到位，跳过", R.index))
+      return spotNextStop(R)
+    end
+    R.retried = true
+    return string.format("goto|%.2f|%.2f|%.2f", stop.x, stop.y, stop.z)
+  end
+  if R.phase == "settle" then
+    if S.killMode then
+      R.killed = R.killed or {}
+      local radius = S.killRadius or S.spotRadius or 30
+      local rows, scanError = scanNear(radius)
+      if scanError then return 'ERR|' .. tostring(scanError) end
+      if S.scanJob then return 'busy|正在分帧扫描定点目标' end
+      local fresh, victims = 0, {}
+      for _, candidate in ipairs(rows) do
+        if (candidate.special or candidate.name_known) and (candidate.distance or 0) <= radius then
+          local key = tostring(candidate.uuid)
+          if not R.caught[key] and not R.givenUp[key] and not R.killed[key] then
+            if candidate.special and not candidate.boss then
+              if S.recordSpecialOnly or specialSkipped(candidate) then
+                S.recordSpecialCreature(candidate)
+              else
+                spotEnqueue(R, candidate)
+                fresh = fresh + 1
+              end
+            elseif candidate.name_known and nameAllowed(candidate.name) and #victims < 8 then
+              victims[#victims + 1] = candidate
+            end
+          end
+        end
+      end
+      if #victims > 0 and S.groupKill then
+        S.killQueue = S.killQueue or {}
+        for _, target in ipairs(victims) do
+          local key = tostring(target.uuid)
+          if not R.killed[key] then
+            R.killed[key] = true
+            S.killQueue[#S.killQueue + 1] = {entity_id = target.entity_id, name = target.name, tries = 0, hp0 = target.hp}
+          end
+        end
+        if not S.killing and #S.killQueue > 0 then
+          S.killing = table.remove(S.killQueue, 1)
+          return string.format("busy|击杀 %s", tostring(S.killing.name or ""))
+        end
+      elseif #victims > 0 then
+        local target = victims[1]
+        R.killed[tostring(target.uuid)] = true
+        S.killing = {entity_id = target.entity_id, name = target.name, tries = 0, hp0 = target.hp}
+        return string.format("busy|击杀 %s", tostring(target.name or ""))
+      end
+      if fresh > 0 then
+        R.phase = "capture"
+        R.nextSubmit = 0
+        return string.format("busy|第 %d 个点发现 %d 只闪光奇波，开始捕捉", R.index, fresh)
+      end
+      if t >= (R.settleUntil or 0) then
+        note(string.format("第 %d 个点击杀完成，跳转", R.index))
+        return spotNextStop(R)
+      end
+      return string.format("busy|第 %d 个点继续扫描（%.0fs）", R.index, (R.settleUntil or t) - t)
+    end
+    local rows, scanError = scanNear(S.spotRadius or 30)
+    if scanError then return 'ERR|' .. tostring(scanError) end
+    if S.scanJob then return 'busy|正在分帧扫描定点目标' end
+    local fresh = 0
+    for _, candidate in ipairs(rows) do
+      if (candidate.special or (candidate.name_known and nameAllowed(candidate.name)))
+         and (candidate.distance or 0) <= (S.spotRadius or 30) then
+        local key = tostring(candidate.uuid)
+        if candidate.special and (S.recordSpecialOnly or specialSkipped(candidate)) then
+          S.recordSpecialCreature(candidate)
+        elseif not R.caught[key] and not R.givenUp[key] then
+          spotEnqueue(R, candidate); fresh = fresh + 1
+        end
+      end
+    end
+    if fresh > 0 then
+      R.phase = "capture"
+      R.nextSubmit = 0
+      return string.format("busy|第 %d 个点发现 %d 只名单奇波，开始投掷", R.index, fresh)
+    end
+    if t >= (R.settleUntil or 0) then
+      note(string.format("第 %d 个点等了 %d 秒没刷出名单奇波，跳过", R.index, S.spotSettleSeconds or 10))
+      return spotNextStop(R)
+    end
+    return string.format("busy|第 %d 个点等待加载（%.0fs）", R.index, (R.settleUntil or t) - t)
+  end
+  if R.phase == "capture" then
+    local queued, inflight = 0, 0
+    for _, job in ipairs(R.jobs) do
+      if job.stage == "queued" then queued = queued + 1 else inflight = inflight + 1 end
+    end
+    if queued > 0 then
+      local canSubmit = (S.spotBatch ~= false) or inflight == 0
+      if canSubmit and t >= (R.nextSubmit or 0) then
+        local job
+        for _, j in ipairs(R.jobs) do if j.stage == "queued" then job = j; break end end
+        if job then spotSubmitJob(job); R.nextSubmit = t + (S.spotStagger or 0.5) end
+      end
+      return string.format("busy|第 %d 个点投掷中（排队 %d，进行中 %d）", R.index, queued, inflight)
+    end
+    if inflight > 0 then
+      return string.format("busy|第 %d 个点等待 %d 个星结结果", R.index, inflight)
+    end
+    local remain = 0
+    if not R.rescanning then S.scanCache = {}; R.rescanning = true end
+    local radius = S.killMode and (S.killRadius or S.spotRadius or 30) or (S.spotRadius or 30)
+    local rows, scanError = scanNear(radius)
+    if scanError then return 'ERR|' .. tostring(scanError) end
+    if S.scanJob then return 'busy|正在分帧复查定点目标' end
+    R.rescanning = nil
+    for _, candidate in ipairs(rows) do
+      local allowed = S.killMode and candidate.special and not candidate.boss
+        or (not S.killMode and (candidate.special or (candidate.name_known and nameAllowed(candidate.name))))
+      if allowed and (candidate.distance or 0) <= radius then
+        local key = tostring(candidate.uuid)
+        if candidate.special and (S.recordSpecialOnly or specialSkipped(candidate)) then
+          S.recordSpecialCreature(candidate)
+        elseif not R.caught[key] and not R.givenUp[key] and (candidate.special or (R.attempts[key] or 0) < (S.spotAttempts or 10)) then
+          spotEnqueue(R, candidate); remain = remain + 1
+        end
+      end
+    end
+    if remain > 0 then
+      R.nextSubmit = 0
+      return string.format("busy|第 %d 个点补投 %d 只", R.index, remain)
+    end
+    if S.killMode then
+      R.phase = "settle"
+      return "busy|特殊目标捕捉完成，继续检查击杀目标"
+    end
+    return spotNextStop(R)
+  end
+  return "busy"
+end
+
 local installToastFilter
 
-function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown, arrived, targets, points, ballFallback, ballOverride, world, tpDelay, capDelay, skipAir, ballList, skipBoss, pointOnce, killNonSpecial, killDexFull, mapUnfilled, requireCatchable, muteToasts, killOthers, killSkipUnfilled)
+function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown, arrived, targets, points, ballFallback, ballOverride, world, tpDelay, capDelay, skipAir, ballList, skipBoss, pointOnce, killNonSpecial, killDexFull, mapUnfilled, requireCatchable, muteToasts, killOthers, killSkipUnfilled, skipSpecial, specialMask, killHits, killRadius, respawnSeconds, verifyCapture, spotRadius, spotStagger, spotAttempts, spotBatch, resumeTimer, autoRelease, autoCraft, releaseThreshold, craftThreshold, killOnFull, spotKillRadius, spotSettleSeconds, recordSpecialOnly, spotKillHits, groupKill)
   local okAll, ret = pcall(function()
     radius = bounded(radius, 25, 1, 120)
     dexLimit = 5   -- 固定 5：图鉴未满模式每物种抓 5 只；指定全图不受限制
@@ -1327,11 +2002,58 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     local modeNumber = tonumber(mode)
     if mode == "map" or modeNumber == 1 then mode = "map"
     elseif mode == "dex" or modeNumber == 2 then mode = "dex"
+    elseif mode == "list" or modeNumber == 4 then mode = "list"
+    elseif mode == "spot" or modeNumber == 5 then mode = "spot"
+    elseif mode == "kill" or modeNumber == 6 then mode = "kill"
     else mode = "near" end
+    if S.mode and S.mode ~= mode then
+      S.stop()
+      S.spotRound = nil
+      S.cycleInit, S.cycleReleaseDone, S.cycleCraftDone = nil, nil, nil
+    end
     S.mode = mode
     S.setInputs(targets, points, ballList)
     local nameList = S.wanted or {}
-    S.ignoreDex = (mode == "map")   -- 指定全图：用户显式指定的目标不受图鉴上限限制
+    S.respawnSeconds = math.max(0, math.min(7200, num(respawnSeconds, 600)))
+    S.verifyCapture = (verifyCapture == nil) or flag(verifyCapture)
+    S.spotRadius = bounded(spotRadius, 30, 5, 500)
+    S.spotStagger = bounded(spotStagger, 0.5, 0.1, 10)
+    S.spotAttempts = math.max(1, math.min(100, math.floor(num(spotAttempts, 10))))
+    S.spotBatch = (spotBatch == nil) or flag(spotBatch)
+    S.resumeTimer = (resumeTimer == nil) or flag(resumeTimer)
+    S.autoRelease = (autoRelease ~= nil) and flag(autoRelease) or false
+    S.autoCraft = (autoCraft ~= nil) and flag(autoCraft) or false
+    S.releaseThreshold = math.max(0, math.min(600, math.floor(num(releaseThreshold, 550))))
+    S.craftThreshold = math.max(0, math.min(999999, math.floor(num(craftThreshold, 200))))
+    S.killOnFull = (killOnFull ~= nil) and flag(killOnFull) or false
+    S.spotKillRadius = bounded(spotKillRadius, 25, 5, 120)
+    S.spotSettleSeconds = bounded(spotSettleSeconds, 10, 2, 60)
+    S.recordSpecialOnly = (recordSpecialOnly ~= nil) and flag(recordSpecialOnly) or false
+    S.spotKillHits = math.max(1, math.min(10, tonumber(spotKillHits) or 3))
+    S.groupKill = (groupKill ~= nil) and flag(groupKill) or false
+    local pointInput = points or S.pointsText or ""
+    if S.pointMode ~= mode or pointInput ~= S.spotInput then
+      cancelSpotJobs()
+      S.spotRound = nil
+      S.pointMode = mode
+      S.spotInput = pointInput
+    if mode == "spot" or mode == "kill" then
+      S.spotPoints = {}
+      for line in tostring(S.spotInput):gmatch("[^\n]+") do
+        local x, y, z = line:match("^P|([^|]*)|([^|]*)|([^|]*)$")
+        local px, py, pz = tonumber(x), tonumber(y), tonumber(z)
+        if px and py and pz then S.spotPoints[#S.spotPoints + 1] = {x = px, y = py, z = pz} end
+      end
+    end
+    S.waitPoint = nil
+    if mode == "list" then
+      for line in tostring(S.spotInput):gmatch("[^\n]+") do
+        local x, y, z = line:match("^W|([^|]*)|([^|]*)|([^|]*)$")
+        local px, py, pz = tonumber(x), tonumber(y), tonumber(z)
+        if px and py and pz then S.waitPoint = {x = px, y = py, z = pz} end
+      end
+    end
+    end
     S.ballFallback = tonumber(ballFallback) or 0
     local nextBallOverride = tonumber(ballOverride) or 0
     if nextBallOverride ~= S.ballOverride then S.ballCache, S.cardProbe = nil, nil end
@@ -1342,7 +2064,7 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     S.skipBoss = skipBoss == nil or flag(skipBoss)
     S.radius = radius
     -- 指定全图模式不受“图鉴次数上限”约束（用户点名要抓的就必须抓）
-    S.ignoreDex = (mode == "map")
+    S.ignoreDex = (mode == "map" or mode == "list")
     S.pointOnce = pointOnce == nil or flag(pointOnce)
     S.enabled = true   -- 走到这里说明 C++ 正在驱动捕捉；快照据此决定是否允许扫描
     S.killNonSpecial = flag(killNonSpecial)
@@ -1352,26 +2074,16 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     S.muteAllToasts = (muteToasts == nil) or flag(muteToasts)
     S.killOthers = flag(killOthers)
     S.killSkipUnfilled = (killSkipUnfilled == nil) or flag(killSkipUnfilled)
-    if not S.toastFiltered then installToastFilter() end
-    local worldNow = tonumber(world) or 0
-    if worldNow > 0 and S.world and S.world ~= worldNow then
-      -- 换图：上一张图的 visited 不能沿用到新图。
-      S.visited = {}
-      S.flagsCache = {}
-      S.nearMark = {}
-      S.tpDone = {}
-      S.tpLog = {}
-      S.failCount = {}
-      S.dexCache = {}
-      S.scanCache = {}
-      S.scanJob = nil
-      S.snapCache = {}
-      S.uiRows = nil
-      S.target = nil
-      S.phase = "idle"
-      S.arrived_at = nil
+    S.skipSpecial = flag(skipSpecial)
+    if not S.skipSpecial then S.skipMarks = {} end   -- 关闭后立刻恢复正常抓取
+    S.specialMask = tonumber(specialMask) or 0
+    S.killHits = math.max(1, math.min(10, tonumber(killHits) or 3))
+    S.killRadius = math.max(5, math.min(60, tonumber(killRadius) or 20))
+    if mode == "spot" or mode == "kill" then
+      S.killHits, S.killRadius = S.spotKillHits, S.spotKillRadius
     end
-    if worldNow > 0 then S.world = worldNow end
+    if not S.toastFiltered then installToastFilter() end
+    setWorld(tonumber(world) or 0)
 
     -- 1) 进行中的星结协议优先：只观察回包，绝不重复提交。
     local cap = captureState()
@@ -1394,6 +2106,17 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       S.capture_after = now() + (S.capDelay or 0)
       local success = cap.success
       local why = cap.error
+      if success and mode == "list" and S.verifyCapture and cap.uuid then
+        local r = cap.row or {}
+        S.verify = {
+          uuid = tostring(cap.uuid), entity_id = r.entity_id, name = r.name or "",
+          pet_id = r.pet_id, before = cap.dex_before or 0,
+          deadline = now() + 8,
+        }
+        cap.stage = "idle"
+        phaseReset()
+        return "busy|已提交星结，等待确认是否真的抓到"
+      end
       if cap.uuid then
         local key = tostring(cap.uuid)
         S.failCount = S.failCount or {}
@@ -1447,6 +2170,55 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       return "ERR|" .. clean(why or "星结未成功")
     end
 
+    -- 名单模式：复核上一次星结是否真的成功（服务器可能假成功）
+    if S.verify then
+      local v = S.verify
+      local handle
+      pcall(function() handle = entityManager().GetEntity(v.entity_id) end)
+      local _, d = entityOf(handle)
+      local stillThere = d ~= nil and tostring(d.UUID) == v.uuid
+      local hp = 0
+      if d then pcall(function() hp = tonumber(d.aliveProperty.hp) or 0 end) end
+      local dexNow
+      if v.pet_id and tonumber(v.pet_id) and tonumber(v.pet_id) > 0 and (v.before or 0) > 0 then
+        S.dexCache = S.dexCache or {}
+        S.dexCache["p" .. tostring(v.pet_id)] = nil
+        local ok, counted = pcall(dexCount, tonumber(v.pet_id), handle)
+        if ok then dexNow = counted end
+      end
+      local dexOk = dexNow ~= nil and (v.before or 0) > 0 and dexNow > (v.before or 0)
+      local confirmed = dexOk or (not stillThere) or hp <= 0
+      if confirmed then
+        S.verify = nil
+        S.visited["e" .. v.uuid] = true
+        S.stats = S.stats or {attempt = 0, ok = 0, fail = 0, last = ""}
+        S.stats.ok = (S.stats.ok or 0) + 1
+        S.failCount = S.failCount or {}
+        S.failCount[v.uuid] = nil
+        note("确认抓到：" .. tostring(v.name or "") .. (dexOk and "（图鉴 +1）" or ""))
+        return "idle|星结成功"
+      end
+      if now() < (v.deadline or 0) then
+        return string.format("busy|等待确认抓捕结果：%s", tostring(v.name or ""))
+      end
+      S.verify = nil
+      local key = v.uuid
+      S.failCount = S.failCount or {}
+      local tries = (S.failCount[key] or 0) + 1
+      S.failCount[key] = tries
+      if tries < 5 then
+        S.retry = {
+          uuid = key, entity_id = v.entity_id, name = v.name or "",
+          at = now() + (S.capDelay or 3), tries = tries,
+        }
+        note(string.format("未确认抓到 %s，重试第 %d 次", tostring(v.name or ""), tries))
+        return "ERR|未确认抓捕成功，重试 " .. tostring(v.name or "")
+      end
+      S.visited["e" .. key] = true
+      S.failCount[key] = nil
+      note("多次未确认，跳过：" .. tostring(v.name or ""))
+      return "ERR|多次未确认抓捕，跳过 " .. tostring(v.name or "")
+    end
     -- 2) 基础状态
     local origin = playerPosition()
     if not origin then return "idle|尚未进入大世界" end
@@ -1471,6 +2243,14 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
         else
           S.dexReflow.at = now() + 1
         end
+      end
+    end
+    if arrived and mode == "list" then
+      if S.listWaitPending then
+        S.listWaitPending = false
+        S.listWaitReached = true
+      elseif (S.listT0 or 0) <= 0 then
+        S.listT0 = now()
       end
     end
     if arrived then
@@ -1509,6 +2289,20 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
           S.nearMark = S.nearMark or {}
           S.forcedSpecial = S.forcedSpecial or {}
           S.uiRows = scanNear(60)   -- 落地扫一次：界面列表就以这次为准
+          if now() >= (S.arriveNoteAt or 0) then
+            S.arriveNoteAt = now() + 5
+            local rows = S.uiRows or {}
+            local best
+            for _, r in ipairs(rows) do
+              if not best or (r.distance or 9e9) < (best.distance or 9e9) then best = r end
+            end
+            note(string.format("到达 %s：附近 %d 只%s", tostring(S.target and S.target.name or "点位"), #rows,
+              best and string.format("（最近 %s %.1fm dex=%s special=%s）", tostring(best.name or "?"),
+                best.distance or 0, tostring(best.dex), tostring(best.special)) or "（空）"))
+            local pet, wantDex = S.target and tonumber(S.target.pet) or 0, nil
+            if pet > 0 then wantDex = dexCount(pet) end
+            note(string.format("点位期望 pet=%d dex=%s kind=%s", pet, tostring(wantDex), tostring(S.target and S.target.kind or "")))
+          end
           local pointKind = starKind(S.target and S.target.name or nil)
           for _, near in ipairs(scanNear(12)) do
             if (near.distance or 999) <= 6 and near.uuid then
@@ -1518,6 +2312,17 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
           end
         end
       end
+      -- A spawn point usually shows nothing until AOI has loaded it, and leaving at once meant the
+      -- route never made a single attempt. Stay a moment when the arrival was a point and it is empty.
+      if S.target and S.target.object_id and #scanNear(12) == 0 then
+        S.arriveWait = now() + 12
+        -- A filtered route can land on points that never hold a creature (habitat markers): after a
+        -- few empty arrivals, sweep the whole map again instead of insisting on the species names.
+        S.emptyPoints = (S.emptyPoints or 0) + 1
+      else
+        S.arriveWait = nil
+        S.emptyPoints = 0
+      end
       S.target = nil
       S.phase = "idle"
       S.weakenHits = 0
@@ -1526,6 +2331,18 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
     end
     if S.teleport_after and now() < S.teleport_after then
       return string.format("busy|已到达，等待瞬移延迟 %.1fs", S.teleport_after - now())
+    end
+
+    if S.enableCheck then
+      S.enableCheck = false
+      if S.killOnFull and mode == "spot" and petBoxCount() >= (S.releaseThreshold or 550) then
+        return "killmode|0|奇波数量达到阈值，直接转杀怪"
+      end
+    end
+    -- 记录点模式走独立状态机（到点等加载 + 批量投掷）
+    if mode == "spot" or mode == "kill" then
+      S.killMode = (mode == "kill")
+      return spotTick(origin, nameList)
     end
 
     -- 3) 打残（BOSS 不可直接捕捉）
@@ -1572,24 +2389,96 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       return string.format("busy|等待捕捉间隔 %.1fs", S.capture_after - now())
     end
 
-    -- 3.5) 秒杀任务优先：非特殊个体 / 图鉴已满的怪
-    if S.killing then
-      local state = killStep()
-      if state == "hitting" then
-        return string.format("busy|秒杀 %s（第 %d 次）", S.killing.name or "", S.killing.tries)
+    -- 3.4) BOSS 保护：附近有 BOSS 时暂停一切动作（不抓、不杀、不瞬移），
+    --      避免误入 BOSS 区域被战斗锁住/来回传送。
+    if S.skipBoss then
+      local bossNear
+      for _, near in ipairs(scanNear(25)) do
+        if near.boss then bossNear = near; break end
       end
-      local finished = S.killing and S.killing.name or ""
-      S.killing = nil
-      if state == "dead" then
-        S.killCount = (S.killCount or 0) + 1
-        -- 杀掉之后把脚下的刷新点也标记掉，避免又瞬移回这个位置继续空转
-        local here = playerPosition()
-        if here then
-          for _, point in ipairs(S.points or {}) do
-            if distance(here, point) <= 12 then S.visited[pointKey(point)] = true end
+      if bossNear then
+        S.target = nil
+        S.phase = "idle"
+        return string.format("busy|附近有 BOSS（%s），暂停捕捉", tostring(bossNear.name or ""))
+      end
+    end
+
+    -- 3.5) 限制每 tick 的目标数和命中数，队列分帧处理。
+    if S.killQueue and #S.killQueue > 0 then
+      local me = entityManager().ControllingHeroEntity
+      local hitsPerTarget = math.max(1, math.min(10, tonumber(S.killHits) or 3))
+      local keep, killed, gone, giveup = {}, 0, 0, 0
+      local killedSpots = {}
+      local targetsRemaining, hitsRemaining = 8, 12
+      for index, job in ipairs(S.killQueue) do
+        if targetsRemaining <= 0 or hitsRemaining <= 0 then
+          for remaining = index, #S.killQueue do
+            keep[#keep + 1] = S.killQueue[remaining]
+          end
+          break
+        end
+        targetsRemaining = targetsRemaining - 1
+        local handle
+        pcall(function() handle = entityManager().GetEntity(job.entity_id) end)
+        if not handle then
+          gone = gone + 1
+        else
+          local _, d = entityOf(handle)
+          local hp = d and tonumber(d.aliveProperty.hp) or 0
+          if not d then
+            gone = gone + 1
+          elseif hp <= 0 then
+            killed = killed + 1
+            killedSpots[#killedSpots + 1] = {x = job.x, z = job.z}
+          else
+            local roundHits = job.roundHits or 0
+            local hitFailed = false
+            while roundHits < hitsPerTarget and hitsRemaining > 0 do
+              local ok = pcall(hitOnce, handle, me, d, S.refl)
+              roundHits = roundHits + 1
+              hitsRemaining = hitsRemaining - 1
+              if not ok then
+                note("秒杀失败：" .. tostring(S.killError or ""))
+                hitFailed = true
+                break
+              end
+              hp = tonumber(d.aliveProperty.hp) or 0
+              if hp <= 0 then break end
+            end
+            if hp <= 0 then
+              killed = killed + 1
+              killedSpots[#killedSpots + 1] = {x = job.x, z = job.z}
+            else
+              if hitFailed or roundHits >= hitsPerTarget then
+                job.roundHits = nil
+                job.tries = (job.tries or 0) + 1
+                if job.tries >= 30 then giveup = giveup + 1 else keep[#keep + 1] = job end
+              else
+                job.roundHits = roundHits
+                keep[#keep + 1] = job
+              end
+            end
           end
         end
-        if finished ~= "" then note("已秒杀：" .. finished .. "（累计 " .. tostring(S.killCount) .. "）") end
+      end
+      S.killQueue = keep
+      if killed > 0 then
+        S.killCount = (S.killCount or 0) + killed
+        -- 被清掉的目标附近点位也算“去过”，避免又瞬移回刚清空的地方
+        local marks = killedSpots or {}
+        for _, spot in ipairs(marks) do
+          for _, point in ipairs(S.points or {}) do
+            if math.abs((point.x or 0) - (spot.x or 0)) <= 15
+               and math.abs((point.z or 0) - (spot.z or 0)) <= 15 then
+              S.visited[pointKey(point)] = true
+            end
+          end
+        end
+        note(string.format("批量秒杀 %d 只（累计 %d）", killed, S.killCount))
+      end
+      if giveup > 0 then note(string.format("有 %d 只打满 30 次仍未击杀，已放弃", giveup)) end
+      if #keep > 0 then
+        return string.format("busy|批量秒杀中，剩余 %d 只", #keep)
       end
     end
 
@@ -1617,6 +2506,13 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
 
     -- 4) 选择目标：先看半径内已加载的活体，再退到全图点位
     if S.phase == "idle" or not S.target then
+      -- Hold at a freshly reached point long enough for the creature to appear.
+      if S.arriveWait then
+        if now() < S.arriveWait then
+          return string.format("busy|到达点位，等待加载 %.1fs", S.arriveWait - now())
+        end
+        S.arriveWait = nil
+      end
       local row
       if mode == "map" then
         if #nameList == 0 then return "idle|请先选择要捕捉的奇波名称" end
@@ -1656,12 +2552,26 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
                and (not victim or (candidate.distance or 0) < (victim.distance or 0)) then victim = candidate end
           end
           if victim then
-            S.killing = {entity_id = victim.entity_id, name = victim.name, tries = 0, hp0 = victim.hp}
-            note(string.format("开始秒杀 %s（HP %s）", tostring(victim.name or ""), tostring(victim.hp or 0)))
             if (victim.distance or 0) > 20 then
               return string.format("goto|%.2f|%.2f|%.2f", victim.x, victim.y, victim.z)
             end
-            return string.format("busy|秒杀非特殊个体 %s", tostring(victim.name or ""))
+            S.killQueue = {}
+            for _, candidate in ipairs(scanNear(S.killRadius or 20)) do
+              local captured = candidate.uuid and S.visited["e" .. tostring(candidate.uuid)]
+              if (not candidate.special) and (not captured) and (candidate.hostile ~= false) and not (candidate.boss and S.skipBoss) then
+                for _, want in ipairs(nameList) do
+                  if candidate.name and candidate.name:find(want, 1, true) then
+                    S.visited["e" .. tostring(candidate.uuid)] = true
+                    S.killQueue[#S.killQueue + 1] = {entity_id = candidate.entity_id, name = candidate.name, tries = 0, x = candidate.x, z = candidate.z}
+                    break
+                  end
+                end
+              end
+            end
+            if #S.killQueue > 0 then
+              note(string.format("批量秒杀（点名非特殊）：%d 只", #S.killQueue))
+              return string.format("busy|批量秒杀 %d 只", #S.killQueue)
+            end
           end
         end
         -- ③ 其余情况：抓未满的 / 任意同名
@@ -1701,12 +2611,29 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
             end
           end
           if victim then
-            S.killing = {entity_id = victim.entity_id, name = victim.name, tries = 0, hp0 = victim.hp}
-            note(string.format("开始秒杀 %s（HP %s）", tostring(victim.name or ""), tostring(victim.hp or 0)))
             if (victim.distance or 0) > 20 then
               return string.format("goto|%.2f|%.2f|%.2f", victim.x, victim.y, victim.z)
             end
-            return string.format("busy|秒杀 %s", tostring(victim.name or ""))
+            -- 一次把 20m 内所有符合条件的都收进队列，批量清场
+            S.killQueue = {}
+            for _, candidate in ipairs(scanNear(S.killRadius or 20)) do
+              local captured = candidate.uuid and S.visited["e" .. tostring(candidate.uuid)]
+              local named = false
+              for _, want in ipairs(nameList) do
+                if candidate.name and candidate.name:find(want, 1, true) then named = true; break end
+              end
+              local dexFull = candidate.dex ~= nil and candidate.dex >= 5
+              local keepBecauseUnfilled = S.killSkipUnfilled and not dexFull
+              if (not candidate.special) and (not captured) and (candidate.hostile ~= false) and (not (candidate.boss and S.skipBoss))
+                 and (not named) and (not keepBecauseUnfilled) and (candidate.distance or 999) <= (S.killRadius or 20) and (candidate.hostile ~= false) then
+                S.visited["e" .. tostring(candidate.uuid)] = true
+                S.killQueue[#S.killQueue + 1] = {entity_id = candidate.entity_id, name = candidate.name, tries = 0, x = candidate.x, z = candidate.z}
+              end
+            end
+            if #S.killQueue > 0 then
+              note(string.format("批量秒杀开始：%d 只", #S.killQueue))
+              return string.format("busy|批量秒杀 %d 只", #S.killQueue)
+            end
           end
         end
         if not row then row = pickPoint(nameList, origin) end
@@ -1722,6 +2649,51 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
           end
           return string.format("idle|全图点位都走过了（%d 个），重新扫描中", #(S.points or {}))
         end
+      elseif mode == "list" then
+        if #nameList == 0 then return "idle|名单模式：请先在“附近奇波”里添加要抓的奇波名称" end
+        local function wanted(candidate)
+          if not candidate.name then return false end
+          for _, want in ipairs(nameList) do
+            if candidate.name:find(want, 1, true) then return true end
+          end
+          return false
+        end
+        -- 名单模式：只抓名单里的奇波，先活体后点位；不秒杀、不巡逻全图。
+        local best, bestDistance
+        for _, candidate in ipairs(scanNear(math.max(radius, 120))) do
+          local captured = candidate.uuid and S.visited["e" .. tostring(candidate.uuid)]
+          if wanted(candidate) and not captured and not entityBlocked(candidate)
+             and not (candidate.boss and S.skipBoss) then
+            if not bestDistance or (candidate.distance or 0) < bestDistance then
+              best, bestDistance = candidate, candidate.distance or 0
+            end
+          end
+        end
+        row = best
+        if not row then row = pickPoint(nameList, origin) end
+        if not row then
+          -- 名单里的目标都处理完了：先去待机点，再按 t0 + 刷新秒数等待
+          local wp = S.waitPoint
+          if wp and not S.listWaitReached then
+            if not S.listWaitPending then
+              S.listWaitPending = true
+              return string.format("goto|%.2f|%.2f|%.2f", wp.x, wp.y, wp.z)
+            end
+            return "busy|前往待机点"
+          end
+          if (S.listT0 or 0) <= 0 then
+            return "wait|60|名单模式：没有匹配到名单内的点位，60 秒后重试"
+          end
+          local seconds = math.floor((S.listT0 or now()) + (S.respawnSeconds or 600) - now())
+          S.visited = {}
+          S.listT0 = 0
+          S.listWaitReached = false
+          S.listWaitPending = false
+          if seconds > 0 then
+            return string.format("wait|%d|名单模式：本轮完成，原地待机等待刷新", seconds)
+          end
+          return "rescan|名单模式：本轮完成，立即开始下一轮"
+        end
       else
         local nearby, scanError = scanNear(radius)
         if scanError then return "ERR|" .. clean(scanError) end
@@ -1731,10 +2703,20 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
             local key = candidate.uuid and ("e" .. tostring(candidate.uuid)) or nil
             if candidate.dex ~= nil and candidate.dex >= dexLimit
                and not (key and S.visited[key]) and not candidate.special
-               and (candidate.distance or 999) <= 20 then
-              S.killing = {entity_id = candidate.entity_id, name = candidate.name, tries = 0}
-              S.visited["e" .. tostring(candidate.uuid)] = true
-              return string.format("busy|秒杀图鉴已满 %s（%d/%d）", tostring(candidate.name or ""), candidate.dex, dexLimit)
+               and (candidate.distance or 999) <= (S.killRadius or 20) and (candidate.hostile ~= false) then
+              S.killQueue = {}
+              for _, other in ipairs(scanNear(S.killRadius or 20)) do
+                local otherKey = other.uuid and ("e" .. tostring(other.uuid)) or nil
+                if other.dex ~= nil and other.dex >= dexLimit and not other.special
+                   and not (otherKey and S.visited[otherKey]) and (other.hostile ~= false) and not (other.boss and S.skipBoss) then
+                  S.visited["e" .. tostring(other.uuid)] = true
+                  S.killQueue[#S.killQueue + 1] = {entity_id = other.entity_id, name = other.name, tries = 0, x = other.x, z = other.z}
+                end
+              end
+              if #S.killQueue > 0 then
+                note(string.format("批量秒杀（图鉴已满）：%d 只", #S.killQueue))
+                return string.format("busy|批量秒杀 %d 只", #S.killQueue)
+              end
             end
           end
         end
@@ -1742,6 +2724,10 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
         local detail
         if not live then live, scanError, detail = pickNear(radius, dexLimit, allowUnknown, weaken) end
         if scanError then return "ERR|" .. clean(scanError) end
+        if not live and detail and now() >= (S.whyNoteAt or 0) then
+          S.whyNoteAt = now() + 5
+          note("无可抓目标：" .. tostring(detail))
+        end
         if not live and mode == "dex" then
           -- 半径内没有未满的：先扩一圈（最多 2 倍半径）找，避免为了远处的点位放弃眼前的目标
           live = pickNear(math.min(radius * 2, 120), dexLimit, allowUnknown, weaken)
@@ -1750,7 +2736,20 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
         if not row then
           -- 半径内没有可抓的（包括图鉴已满），就退到全图最近的未访问点位，
           -- 不再因为“25m 内没有”而停在原地。
-          row = pickPoint({}, origin, radius)
+          -- One blind sweep after a streak of empty points, then back to the filtered route: a sticky
+          -- fallback would turn the whole session into the old map-wide wandering.
+          local blind = (S.emptyPoints or 0) >= 3
+          if blind then S.emptyPoints = 0 end
+          local wanted = blind and nil or unfilledPointNames(dexLimit)
+          if wanted then
+            if #wanted == 0 then
+              phaseReset()
+              return string.format("idle|图鉴未满的物种没有剩余点位（点位 %d 个）", #(S.points or {}))
+            end
+            row = pickPoint(wanted, origin, radius)
+          else
+            row = pickPoint({}, origin, radius)
+          end
           if not row then
             phaseReset()
             -- 一轮点位已经全部访问过：清空 visited 并请求重新扫描，形成
@@ -1847,6 +2846,14 @@ function S.tick(mode, radius, dexLimit, waitSeconds, weaken, hpPct, allowUnknown
       S.target = nil
       S.phase = "idle"
       return "idle|目标实体已变化，重新搜索"
+    end
+    if specialSkipped(row) then
+      recordManual(row)
+      S.skipMarks = S.skipMarks or {}
+      S.skipMarks["e" .. tostring(row.uuid)] = true
+      S.target = nil
+      S.phase = "idle"
+      return string.format("idle|特殊个体仅记录（%s【%s】）", tostring(row.name or ""), tostring(row.special or ""))
     end
     local catchable = tryCatchable(h, me)
     if not catchable and not row.special and S.requireCatchable ~= false then
@@ -1986,14 +2993,14 @@ function S.snapshot()
     for _, line in ipairs(S.log or {}) do logs[#logs + 1] = jsonString(line) end
     local cap = captureState()
     -- 未在捕捉时也去读一次当前星结卡，界面才能确认“卡选没选”。
-    local ball, ballSource = pickBall()
+    local ball, ballSource = pickBall(nil, true)
     local ballCount = 0
     if ball > 0 then
       local bag = world().BagMgr
       if bag then pcall(function() ballCount = tonumber(bag:getItemNumByItemId(ball)) or 0 end) end
     end
     return string.format(
-      '{"ready":true,"phase":%s,"mode":%s,"ball":%d,"ballCount":%d,"ballSource":%s,"balls":[%s],"target":%s,"history":[%s],"stats":{"attempt":%d,"ok":%d,"fail":%d,"last":%s},"special":%s,"probe":%s,"capStage":%s,"capError":%s,"scanError":%s,"targets":[%s],"near":[%s],"killCount":%d,"tpCount":%d,"tpLog":[%s],"pointList":[%s],"log":[%s]}',
+      '{"ready":true,"phase":%s,"mode":%s,"ball":%d,"ballCount":%d,"ballSource":%s,"balls":[%s],"target":%s,"history":[%s],"stats":{"attempt":%d,"ok":%d,"fail":%d,"last":%s},"special":%s,"probe":%s,"capStage":%s,"capError":%s,"scanError":%s,"targets":[%s],"near":[%s],"manual":[%s],"killCount":%d,"tpCount":%d,"tpLog":[%s],"pointList":[%s],"log":[%s]}',
       jsonString(S.phase or "idle"), jsonString(S.mode or "near"),
       ball, ballCount, jsonString(ballSource or ""),
       table.concat(ballRows, ","), targetJson, table.concat(history, ","),
@@ -2009,6 +3016,16 @@ function S.snapshot()
       jsonString(cap.stage or "idle"), jsonString(cap.error or ""),
       jsonString(err or ""),
       table.concat(wanted, ","), table.concat(near, ","),
+      (function()
+        local out = {}
+        for i, item in ipairs(S.manual or {}) do
+          if i > 30 then break end
+          out[#out + 1] = string.format('{"t":%s,"name":%s,"kind":%s,"x":%.0f,"z":%.0f,"id":%d}',
+            jsonString(item.t or ""), jsonString(item.name or ""), jsonString(item.kind or ""),
+            tonumber(item.x) or 0, tonumber(item.z) or 0, tonumber(item.id) or 0)
+        end
+        return table.concat(out, ",")
+      end)(),
       tonumber(S.killCount) or 0,
       tonumber(S.tpCount) or 0, (function()
         local out = {}
@@ -2201,6 +3218,21 @@ function S.probe()
       add("toastWrapped", tostring(S.toastWrapped or 0))
     end
 
+    do
+      local codes = {}
+      pcall(function()
+        local t = typeof(CS.Protocal.Cs.ErrCode)
+        local values = CS.System.Enum.GetValues(t)
+        for i = 0, values.Length - 1 do
+          local v = CS.System.Convert.ToInt32(values:GetValue(i))
+          if v == 10885 or (v >= 10800 and v <= 10900) then
+            codes[#codes + 1] = tostring(CS.System.Enum.GetName(t, values:GetValue(i))) .. "=" .. tostring(v)
+          end
+        end
+      end)
+      add("errCodes", table.concat(codes, ","))
+    end
+
     local text = table.concat(out, " § ")
     S.probeText = text
     note(string.format("探测完成：%d 段（已写入“复制诊断信息”）", #out))
@@ -2355,31 +3387,437 @@ function S.setContext(ballFallback, ballOverride, world, ballList, enabled)
   local nextBallOverride = tonumber(ballOverride) or 0
   if nextBallOverride ~= S.ballOverride then S.ballCache, S.cardProbe = nil, nil end
   S.ballOverride = nextBallOverride
-  local worldNow = tonumber(world) or 0
-  if worldNow > 0 and S.world ~= worldNow then
-    S.visited, S.flagsCache, S.dexCache, S.scanCache, S.snapCache = {}, {}, {}, {}, {}
-    S.scanJob, S.target, S.phase, S.arrived_at = nil, nil, "idle", nil
-    S.world = worldNow
-  end
+  setWorld(tonumber(world) or 0)
   S.setInputs(nil, nil, ballList)
   return "ok"
 end
 
+
+-- 放生界面诊断 v7：快速选择/确认页的绑定、回调、选项结构（只读）
+function S.probeUI()
+  local lines = {}
+  local function add(text) lines[#lines + 1] = tostring(text) end
+  add("Kibo UI probe: " .. tostring(now()))
+  local ui = GG("L_UI")
+  add("L_UI=" .. (ui and "yes" or "no"))
+  local function dumpMethods(label, page)
+    if type(page) ~= "table" then return end
+    local methods = page.methods
+    if type(methods) ~= "table" then add(label .. " no methods"); return end
+    local fns = {}
+    for key, fn in pairs(methods) do if type(fn) == "function" then fns[#fns + 1] = tostring(key) end end
+    table.sort(fns)
+    add(label .. " methods: " .. table.concat(fns, ","))
+    local mods = page.modules
+    if type(mods) == "table" then
+      for key, mod in pairs(mods) do
+        local mf = {}
+        if type(mod) == "table" then
+          for name, fn in pairs(mod) do if type(fn) == "function" then mf[#mf + 1] = tostring(name) end end
+        end
+        table.sort(mf)
+        if #mf > 0 then add(label .. " module " .. tostring(key) .. ": " .. table.concat(mf, ",")) end
+      end
+    end
+  end
+  if ui then
+    local ok, pages = pcall(function() return ui:getAllPages() end)
+    add("getAllPages=" .. tostring(ok) .. " type=" .. type(pages))
+    if ok and type(pages) == "table" then
+      for key, page in pairs(pages) do
+        local name = type(key) == "string" and key or (type(page) == "table" and page.name) or nil
+        add("PAGE " .. tostring(name))
+        dumpMethods("  " .. tostring(name), page)
+      end
+    end
+    local candidates = {"pageProduct","pageProductMain","pageCraft","pageCraftMain","pageMake","pageManufacture",
+      "pageWorkbench","pageProductPet","pagePetProduct","pagePetBox","pagePetReleaseQuickSelect","pagePetReleaseConfirm",
+      "pagePet","pagePetHouse","pagePetCraft","pageCraftPet"}
+    for _, name in ipairs(candidates) do
+      local open = false
+      if ui.checkPageOpen then pcall(function() open = ui:checkPageOpen(name) == true end) end
+      if open then
+        add("OPEN " .. name)
+        local page = nil
+        pcall(function() page = ui:getPage(name) end)
+        dumpMethods("  " .. name, page)
+      end
+    end
+  end
+  local okLoaded, loaded = pcall(function() return package.loaded end)
+  if okLoaded and type(loaded) == "table" then
+    for name, mod in pairs(loaded) do
+      if type(name) == "string" then
+        local lower = name:lower()
+        if lower:find("product") or lower:find("craft") or lower:find("make") then
+          add("MODULE " .. name)
+          if type(mod) == "table" then
+            local fns = {}
+            for key, fn in pairs(mod) do if type(fn) == "function" then fns[#fns + 1] = tostring(key) end end
+            table.sort(fns)
+            add("  funcs: " .. table.concat(fns, ","))
+          end
+        end
+      end
+    end
+  end
+  local function signature(label, fn)
+    if type(fn) ~= "function" then add(label .. " not function"); return end
+    local ok, info = pcall(debug.getinfo, fn, "uS")
+    if ok and info then add(label .. " params=" .. tostring(info.nparams) .. " ups=" .. tostring(info.nups)) end
+  end
+  local function dumpClassFields(label, cls)
+    if type(cls) ~= "table" then add(label .. " type=" .. type(cls)); return end
+    local fields = {}
+    for key, value in pairs(cls) do
+      if type(value) ~= "function" then fields[#fields + 1] = tostring(key) .. ":" .. type(value) end
+    end
+    table.sort(fields)
+    add(label .. " fields: " .. table.concat(fields, ","))
+    for _, getter in ipairs({"getInstance","instance","_instance","inst","singleton"}) do
+      local value = cls[getter]
+      if type(value) == "function" then
+        local ok, inst = pcall(function() return value(cls) end)
+        add(label .. ":" .. getter .. "() ok=" .. tostring(ok) .. " type=" .. type(inst))
+        if ok and type(inst) == "table" then
+          local fns = {}
+          for key, fn in pairs(inst) do if type(fn) == "function" then fns[#fns + 1] = tostring(key) end end
+          table.sort(fns)
+          add(label .. " instance funcs: " .. table.concat(fns, ","))
+        end
+      elseif value ~= nil then
+        add(label .. "." .. getter .. " type=" .. type(value))
+      end
+    end
+  end
+  local pm = nil
+  pcall(function() pm = require("ui.manager.product.productManager") end)
+  if not pm then pcall(function() pm = GG("ui.manager.product.productManager") end) end
+  add("productManager=" .. type(pm))
+  dumpClassFields("pm", pm)
+  local store = nil
+  pcall(function() store = require("ui.store.product.productStore") end)
+  if not store then pcall(function() store = GG("ui.store.product.productStore") end) end
+  add("productStore=" .. type(store))
+  dumpClassFields("store", store)
+  if type(store) == "table" then
+    for _, name in ipairs({"req_CSProtoSimpleProductStart","req_CSProtoProductStartImmediately","getHadProductRecordNumById","getFastProductMap"}) do
+      local fn = store[name]
+      if type(fn) == "function" then
+        local ok, info = pcall(debug.getinfo, fn, "uS")
+        if ok and info then add("store." .. name .. " params=" .. tostring(info.nparams)) end
+      end
+    end
+  end
+  if type(pm) == "table" then
+    for _, name in ipairs({"req_CSProtoSimpleProductStart","req_CSProtoProductStartImmediately","getMaxCanProductNum",
+        "getQuickProductDataList","getProductDataListForPageProduct","getProductState","isMaterialEnough",
+        "getCanDoMaxNum","req_CSProtoSimpleProductCancel"}) do signature("pm." .. name, pm[name]) end
+    local ok, list = pcall(function() return pm:getQuickProductDataList() end)
+    add("quickList ok=" .. tostring(ok) .. " type=" .. type(list))
+    if ok and type(list) == "table" then
+      local count, first = 0, nil
+      for _, entry in pairs(list) do count = count + 1; if not first then first = entry end end
+      add("quickList count=" .. count)
+      if type(first) == "table" then
+        local keys = {}
+        for key in pairs(first) do keys[#keys + 1] = tostring(key) end
+        table.sort(keys)
+        add("quick sample keys: " .. table.concat(keys, ","))
+      end
+    end
+  end
+  local tpl = nil
+  pcall(function() tpl = require("ui.configTpl.productsTpl") end)
+  if not tpl then pcall(function() tpl = GG("ui.configTpl.productsTpl") end) end
+  add("productsTpl=" .. type(tpl))
+  if type(tpl) == "table" then
+    local ok, list = pcall(function() return tpl:getList() end)
+    add("productList ok=" .. tostring(ok) .. " type=" .. type(list) .. " err=" .. tostring(ok and "" or list))
+    if ok and type(list) == "table" then
+      local count, samples = 0, {}
+      for _, row in pairs(list) do
+        count = count + 1
+        if #samples < 5 and type(row) == "table" then
+          local name = ""
+          pcall(function() name = tpl:getName(tpl:getId(row)) or "" end)
+          samples[#samples + 1] = tostring(tpl:getId(row)) .. ":" .. tostring(name)
+        end
+      end
+      add("productList count=" .. count .. " samples=" .. table.concat(samples, ";"))
+    end
+  end
+  local function looksLikeStore(value)
+    if type(value) ~= "table" then return false end
+    local a = value["req_CSProtoSimpleProductStart"]
+    local b = value["getQuickProductDataList"]
+    local c = value["req_CSProtoProductStartImmediately"]
+    return type(a) == "function" or type(b) == "function" or type(c) == "function"
+  end
+  local function dumpStore(label, value)
+    local fns = {}
+    for key, fn in pairs(value) do
+      if type(fn) == "function" then fns[#fns + 1] = tostring(key) end
+    end
+    table.sort(fns)
+    add(label .. " funcs: " .. table.concat(fns, ","))
+    local fields = {}
+    for key, field in pairs(value) do
+      if type(field) ~= "function" then fields[#fields + 1] = tostring(key) .. ":" .. type(field) end
+    end
+    table.sort(fields)
+    add(label .. " fields: " .. table.concat(fields, ","))
+  end
+  for _, name in ipairs({"L_ProductStore","L_ProductManager","L_Product","L_ProductAction","L_HomeProductStore","L_ProductState"}) do
+    local value = GG(name)
+    add("GG " .. name .. "=" .. type(value))
+    if looksLikeStore(value) then dumpStore("  " .. name, value) end
+  end
+  local found = 0
+  for key, value in pairs(_G) do
+    if found < 8 and looksLikeStore(value) then
+      found = found + 1
+      add("GLOBAL STORE " .. tostring(key))
+      dumpStore("  " .. tostring(key), value)
+    end
+  end
+  local okLoaded2, loaded2 = pcall(function() return package.loaded end)
+  if okLoaded2 and type(loaded2) == "table" then
+    for key, value in pairs(loaded2) do
+      if found < 16 and looksLikeStore(value) then
+        found = found + 1
+        add("LOADED STORE " .. tostring(key))
+        dumpStore("  " .. tostring(key), value)
+      end
+    end
+  end
+  add("done")
+  return table.concat(lines, "\n")
+end
+
+function S.probeRelease()
+  local lines = {}
+  local function add(text) lines[#lines + 1] = tostring(text) end
+  add("Kibo release UI probe v7")
+  add("clock=" .. tostring(now()))
+  local function signature(label, fn)
+    if type(fn) ~= "function" then add(label .. " not function"); return end
+    local ok, info = pcall(debug.getinfo, fn, "uS")
+    if not ok or type(info) ~= "table" then add(label .. " info err"); return end
+    local ups = {}
+    for i = 1, 10 do
+      local name = debug.getupvalue(fn, i)
+      if not name then break end
+      ups[#ups + 1] = tostring(name)
+    end
+    add(label .. " params=" .. tostring(info.nparams) .. " ups=" .. table.concat(ups, ","))
+  end
+  local function dumpTable(label, obj, depth, numeric)
+    if type(obj) ~= "table" then add(label .. " type=" .. type(obj)); return end
+    local fields, items = {}, {}
+    for key, value in pairs(obj) do
+      if type(key) == "number" then
+        items[#items + 1] = tostring(key) .. ":" .. type(value)
+      elseif type(key) == "string" then
+        if type(value) == "function" then
+          fields[#fields + 1] = key .. ":fn"
+        elseif type(value) == "table" then
+          fields[#fields + 1] = key .. ":table"
+        else
+          fields[#fields + 1] = key .. "=" .. tostring(value)
+        end
+      end
+    end
+    table.sort(fields); table.sort(items)
+    add(label .. " fields: " .. table.concat(fields, ","))
+    if #items > 0 then add(label .. " numeric(" .. #items .. "): " .. table.concat(items, ",")) end
+    if depth > 0 then
+      for key, value in pairs(obj) do
+        if type(key) == "string" and type(value) == "table" and key ~= "class" and key ~= "cls" and key ~= "parent" and key ~= "modules" and key ~= "bindComponentsCache" and key ~= "uiBinding" and key ~= "csharpPage" and key ~= "config" then
+          dumpTable(label .. "." .. key, value, depth - 1, false)
+        end
+      end
+    end
+  end
+  local ui = GG("L_UI")
+  local function pageOf(name)
+    local page = nil
+    if ui and ui.getPage then pcall(function() page = ui:getPage(name) end) end
+    return page
+  end
+  local quick = nil
+  if ui and ui.checkPageOpen and ui:checkPageOpen("pagePetReleaseQuickSelect") then quick = pageOf("pagePetReleaseQuickSelect") end
+  if quick then
+    add("QUICK SELECT")
+    local options = quick.options
+    if type(options) == "table" then
+      dumpTable("quick.options", options, 1, false)
+      if type(options.callback) == "function" then signature("quick.options.callback", options.callback) end
+    end
+    if type(quick.bind) == "table" then dumpTable("quick.bind", quick.bind, 1, false) end
+    local methods = quick.methods
+    if type(methods) == "table" then
+      for key, fn in pairs(methods) do signature("quick.methods." .. tostring(key), fn) end
+    end
+    local mods = quick.modules
+    if type(mods) == "table" then
+      for key, mod in pairs(mods) do dumpTable("quick.modules." .. tostring(key), mod, 2, true) end
+    end
+  end
+  local confirm = nil
+  if ui and ui.checkPageOpen and ui:checkPageOpen("pagePetReleaseConfirm") then confirm = pageOf("pagePetReleaseConfirm") end
+  if confirm then
+    add("CONFIRM")
+    local options = confirm.options
+    if type(options) == "table" then
+      dumpTable("confirm.options", options, 1, false)
+      if type(options.pets) == "table" then
+        local count, first = 0, nil
+        for _, pet in pairs(options.pets) do count = count + 1; if not first then first = pet end end
+        add("confirm.options.pets count=" .. count)
+        if type(first) == "table" then dumpTable("confirm.pet sample", first, 1, false) end
+      end
+    end
+    if type(confirm.bind) == "table" then dumpTable("confirm.bind", confirm.bind, 1, false) end
+    local methods = confirm.methods
+    if type(methods) == "table" then
+      for key, fn in pairs(methods) do signature("confirm.methods." .. tostring(key), fn) end
+    end
+    local mods = confirm.modules
+    if type(mods) == "table" then
+      for key, mod in pairs(mods) do
+        dumpTable("confirm.modules." .. tostring(key), mod, 1, true)
+        if type(mod) == "table" and type(mod.methods) == "table" then
+          for name, fn in pairs(mod.methods) do signature("confirm.modules." .. tostring(key) .. ".methods." .. tostring(name), fn) end
+        end
+      end
+    end
+    if type(confirm.rewards) == "table" then dumpTable("confirm.rewards", confirm.rewards, 0, false) end
+  end
+  local managerClass = nil
+  pcall(function() managerClass = require("ui.manager.pet.petReleaseManager") end)
+  if managerClass then
+    dumpTable("managerClass", managerClass, 0, false)
+    if type(managerClass.instance) == "table" then
+      dumpTable("managerClass.instance", managerClass.instance, 1, false)
+    end
+  end
+  local found = 0
+  pcall(function()
+    for key, value in pairs(_G) do
+      if found < 10 and type(key) == "string" and type(value) == "table" then
+        local hasManager = false
+        pcall(function() hasManager = type(value.selectGuids) == "table" and type(value.setPetSelectedRelease) == "function" end)
+        if hasManager then
+          add("GLOBAL LIVE MANAGER " .. key)
+          dumpTable("  " .. key, value, 1, false)
+          found = found + 1
+        end
+      end
+    end
+  end)
+  if found == 0 then add("no global live manager") end
+  add("done")
+  return table.concat(lines, "\n")
+end
+
+function S.openPetBox()
+  local ui = GG("L_UI")
+  if not ui then return "no-ui" end
+  local ok, err = pcall(function() return ui:open("pagePetBox") end)
+  if ok then return "ok" end
+  local ok2, err2 = pcall(function() return ui:createPage("pagePetBox") end)
+  if ok2 then return "created" end
+  return "fail:" .. tostring(err) .. "/" .. tostring(err2)
+end
+
+function S.onEnabled()
+  S.enableCheck = true
+  return "ok"
+end
+
+function S.taskFinished()
+  S.releasePending = false
+  S.cycleDelayUntil = now() + 2.5
+  return "ok"
+end
+
+function S.releaseFinished()
+  S.releasePending = false
+  S.releaseCooldownUntil = now() + 600
+  return "ok"
+end
+
+function S.setTargets(text)
+  local list = {}
+  for item in tostring(text or ""):gmatch("[^\n]+") do
+    item = item:gsub("^%s+", ""):gsub("%s+$", "")
+    if #item > 0 then list[#list + 1] = item end
+  end
+  S.wanted = list
+  return "ok"
+end
+
+function S.setResumeTimer(value)
+  S.resumeTimer = (value == nil) or flag(value)
+  return "ok"
+end
+
 function S.stop()
+  S.enabled = false
+  cancelSpotJobs()
+  -- resumeTimer=true：保留本轮计时和进度，重开后继续倒计时；
+  -- resumeTimer=false：清空计时和进度，重开后从第一点开始新一轮。
+  if not S.resumeTimer then
+    S.spotRound = nil
+    S.listT0 = 0
+    S.listWaitReached = false
+    S.listWaitPending = false
+    S.verify = nil
+    S.visited = {}
+    S.tpDone = {}
+    S.nearMark = {}
+    S.retry = nil
+    S.phase = "idle"
+    S.target = nil
+    S.emptyPoints = 0
+  end
   local cap = captureState()
   cap.stage = "idle"
   cap.error = nil
   phaseReset()
   S.scanJob = nil
-  S.killing, S.retry = nil, nil
+  S.killing, S.retry, S.killQueue = nil, nil, {}
   S.ballCache = nil
   S.cooldown = {}
   return "ok"
 end
 
+-- 名单模式：待机结束后由 C++ 调用，清掉本轮进度重新开始
+function S.resumeSweep()
+  cancelSpotJobs()
+  S.spotRound = nil
+  S.scanJob, S.scanCache = nil, {}
+  S.visited = {}
+  S.tpDone = {}
+  S.nearMark = {}
+  S.retry = nil
+  S.verify = nil
+  S.target = nil
+  S.phase = "idle"
+  S.listT0 = 0
+  S.listWaitReached = false
+  S.listWaitPending = false
+  S.emptyPoints = 0
+  note("刷新等待结束，开始下一轮名单捕捉")
+  return "ok"
+end
 function S.reset()
+  cancelSpotJobs()
+  S.spotRound = nil
+  S.cycleInit, S.cycleReleaseDone, S.cycleCraftDone = nil, nil, nil
   S.scanJob, S.scanCache, S.snapCache = nil, {}, {}
-  S.killing, S.retry = nil, nil
+  S.killing, S.retry, S.killQueue = nil, nil, {}
   S.ballCache, S.cardProbe = nil, nil
   phaseReset()
   S.visited = {}

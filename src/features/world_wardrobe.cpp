@@ -6,6 +6,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <memory>
+#include <source_location>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -47,8 +48,13 @@ struct Snapshot {
 std::unique_ptr<Snapshot> snapshot;
 
 [[noreturn]] void Fail(std::string message) { throw std::runtime_error(std::move(message)); }
-Root Hold(ManagedObject* object) {
-    if (!object) Fail("Wardrobe managed result is null");
+Root Hold(ManagedObject* object, std::string_view context = {},
+          std::source_location location = std::source_location::current()) {
+    if (!object) {
+        const auto source = context.empty() ? std::string_view(location.function_name()) : context;
+        Fail("Wardrobe managed result is null [" + std::string(source) +
+             " | world_wardrobe.cpp:" + std::to_string(location.line()) + "]");
+    }
     auto root = std::make_unique<ManagedRoot>(*api, object);
     if (!root->Get()) Fail("Cannot retain wardrobe managed object");
     return root;
@@ -104,7 +110,7 @@ Root New(void* klass) {
     return result;
 }
 Root DeepClone(ManagedObject* value) {
-    auto result = Hold(Call(b.clone, nullptr, {value}));
+    auto result = Hold(Call(b.clone, nullptr, {value}), "ProtoBuf.Serializer.NonGeneric.DeepClone");
     if (result->Get() == value || api->object_get_class(result->Get()) != api->object_get_class(value))
         Fail("Wardrobe protobuf clone did not preserve an independent object");
     return result;
@@ -127,7 +133,7 @@ std::vector<std::int32_t> CopyIntegers(ManagedObject* collection, bool set = fal
     return result;
 }
 std::vector<std::int32_t> Keys(ManagedObject* dictionary) {
-    auto keys = Hold(Call(dictionary, "get_Keys", {}, "@ref"));
+    auto keys = Hold(Call(dictionary, "get_Keys", {}, "@ref"), "Dictionary.get_Keys");
     return CopyIntegers(keys->Get());
 }
 enum class DictValue { Integer, Parts, Dictionary };
@@ -138,9 +144,11 @@ Root CloneDictionary(ManagedObject* source, DictValue values) {
             auto value = Value<int>(Call(source, "get_Item", {"System.Int32"}, "System.Int32", {&key}));
             Call(clone->Get(), "Add", {"System.Int32", "System.Int32"}, "System.Void", {&key, &value});
         } else {
-            auto original = Hold(Call(source, "get_Item", {"System.Int32"}, "@ref", {&key}));
+            auto original = Hold(Call(source, "get_Item", {"System.Int32"}, "@ref", {&key}),
+                                 "Dictionary.get_Item key=" + std::to_string(key));
             Root value = values == DictValue::Parts
-                ? Hold(Call(original->Get(), "Clone", {}, "Azur.Gameplay.PlayerModule.PlayerModPartData"))
+                ? Hold(Call(original->Get(), "Clone", {}, "Azur.Gameplay.PlayerModule.PlayerModPartData"),
+                       "PlayerModPartData.Clone key=" + std::to_string(key))
                 : CloneDictionary(original->Get(), DictValue::Integer);
             const auto type = api->TypeName(api->class_get_type(api->object_get_class(value->Get())));
             Call(clone->Get(), "Add", {"System.Int32", type}, "System.Void", {&key, value->Get()});
@@ -154,7 +162,8 @@ Root CloneList(ManagedObject* source, bool parts) {
     if (count < 0 || count > 65536) Fail("Wardrobe list exceeds recovered table limit");
     for (int i = 0; i < count; ++i) {
         if (parts) {
-            auto value = Hold(Call(source, "get_Item", {"System.Int32"}, "Protocal.Cs.PartInfo", {&i}));
+            auto value = Hold(Call(source, "get_Item", {"System.Int32"}, "Protocal.Cs.PartInfo", {&i}),
+                              "PartInfo list item=" + std::to_string(i));
             auto cloned = DeepClone(value->Get());
             Call(clone->Get(), "Add", {"Protocal.Cs.PartInfo"}, "System.Void", {cloned->Get()});
         } else {
@@ -182,8 +191,8 @@ void Refresh() {
 std::unique_ptr<Snapshot> Capture(ManagedObject* player) {
     auto saved = std::make_unique<Snapshot>();
     saved->player = Hold(player);
-    saved->avatar = Hold(ReadRef(player, b.avatar_field));
-    saved->unlocks = Hold(ReadRef(player, b.unlock_field));
+    saved->avatar = Hold(ReadRef(player, b.avatar_field), "MyPlayerData.avatarData");
+    saved->unlocks = Hold(ReadRef(player, b.unlock_field), "MyPlayerData.unlockedClothes");
     saved->unlocked = CopyIntegers(saved->unlocks->Get(), true);
     for (const auto& field : b.fields) {
         SavedField item;
@@ -192,12 +201,16 @@ std::unique_ptr<Snapshot> Capture(ManagedObject* player) {
             item.integer = true;
             api->field_get_value(saved->avatar->Get(), field.field, &item.scalar);
         } else if (auto* value = ReadRef(saved->avatar->Get(), field.field)) {
-            if (field.type == "System.String") item.reference = Hold(value); // Strings are immutable.
-            else if (field.name == "m_PartInfoDict") item.reference = CloneDictionary(value, DictValue::Parts);
-            else if (field.name == "m_mapSex2ClothId2PresetId") item.reference = CloneDictionary(value, DictValue::Dictionary);
-            else if (field.name == "m_listDecorate") item.reference = CloneList(value, true);
-            else if (field.name == "m_PartIdList") item.reference = CloneList(value, false);
-            else item.reference = DeepClone(value);
+            try {
+                if (field.type == "System.String") item.reference = Hold(value); // Strings are immutable.
+                else if (field.name == "m_PartInfoDict") item.reference = CloneDictionary(value, DictValue::Parts);
+                else if (field.name == "m_mapSex2ClothId2PresetId") item.reference = CloneDictionary(value, DictValue::Dictionary);
+                else if (field.name == "m_listDecorate") item.reference = CloneList(value, true);
+                else if (field.name == "m_PartIdList") item.reference = CloneList(value, false);
+                else item.reference = DeepClone(value);
+            } catch (const std::exception& e) {
+                Fail("Capture PlayerWardrobeData." + field.name + " | " + e.what());
+            }
         }
         saved->fields.push_back(std::move(item));
     }
@@ -233,9 +246,9 @@ Root EncodeIds(const std::vector<std::int32_t>& ids) {
 }
 void Unlock() {
     bool async = false;
-    auto table = Hold(Call(b.table, nullptr, {&async}));
+    auto table = Hold(Call(b.table, nullptr, {&async}), "TDClothingItemTable.GetInstance");
     Call(b.table_count, table->Get()); // Same lazy-table initialization as 0x1800507E0.
-    auto offsets = Hold(ReadRef(table->Get(), b.table_offsets));
+    auto offsets = Hold(ReadRef(table->Get(), b.table_offsets), "TDClothingItemTable.m_DataOffset");
     auto ids = Keys(offsets->Get());
     std::erase_if(ids, [](int id) { return id <= 0; });
     if (ids.empty()) Fail("Clothing table has no IDs");
@@ -277,7 +290,7 @@ void Apply(ManagedObject* clothes) {
     Refresh();
 }
 void StartCurrent() {
-    auto player = Hold(CurrentPlayer());
+    auto player = Hold(CurrentPlayer(), "PlayerManager.myPlayerData");
     if (snapshot && snapshot->player->Get() == player->Get()) return;
     Restore(false);
     snapshot = Capture(player->Get());
@@ -451,19 +464,22 @@ StatusSnapshot ReadSnapshot() {
     result.error=ready?operation_error:bind_error;if(!ready)return result;
     try{
         auto* player=CurrentPlayer();if(!player)return result;auto player_root=Hold(player);
-        auto unlocks=Hold(ReadRef(player,b.unlock_field));
+        auto unlocks=Hold(ReadRef(player,b.unlock_field), "MyPlayerData.unlockedClothes");
         const auto unlocked=Value<int>(Call(unlocks->Get(),"get_Count",{},"System.Int32"));
         if(unlocked<0||unlocked>65536)Fail("Wardrobe unlocked count exceeds recovered table limit");
         result.unlocked_count=static_cast<unsigned>(unlocked);
         if(!clothing_catalog_known){
-            bool async=false;auto table=Hold(Call(b.table,nullptr,{&async}));Call(b.table_count,table->Get());
-            auto offsets=Hold(ReadRef(table->Get(),b.table_offsets));auto ids=Keys(offsets->Get());
+            bool async=false;auto table=Hold(Call(b.table,nullptr,{&async}), "TDClothingItemTable.GetInstance");Call(b.table_count,table->Get());
+            auto offsets=Hold(ReadRef(table->Get(),b.table_offsets), "TDClothingItemTable.m_DataOffset");auto ids=Keys(offsets->Get());
             clothing_catalog_count=static_cast<unsigned>(std::count_if(ids.begin(),ids.end(),[](int id){return id>0;}));
             clothing_catalog_known=true;
         }
         result.clothing_count=clothing_catalog_count;
         result.counts_known=true;
-    }catch(const std::exception& e){result.error=e.what();}
+    }catch(const std::exception& e){
+        if(!result.error.empty())result.error+=" | ";
+        result.error+="Wardrobe counts failed | ";result.error+=e.what();
+    }
     return result;
 }
 bool Available(std::string_view key) { return Owns(key) && ready; }
@@ -483,7 +499,7 @@ bool Set(std::string_view key, double value, std::string& error) {
         enabled = true;
         StartCurrent(); operation_error.clear();return true;
     } catch (const std::exception& e) {
-        error = e.what(); enabled = false;
+        error = "Wardrobe enable failed | "; error += e.what(); enabled = false;
         try { Restore(true);restore_pending=false; } catch (const std::exception& restore) { restore_pending=true;error += "; restore: "; error += restore.what(); }
         operation_error = error;return false;
     }

@@ -234,11 +234,26 @@ Vec2 CursorPoint() {
     if(!GetCursorPos(&cursor)||!ScreenToClient(window,&cursor)||!GetClientRect(window,&rect))Fail("Cannot read map cursor position");
     const auto width=rect.right-rect.left,height=rect.bottom-rect.top;
     if(width<=0||height<=0||cursor.x<0||cursor.y<0||cursor.x>width||cursor.y>height)Fail("Cursor is outside the game client");
-    if(!b.screen_width||!b.screen_height)Fail("大地图光标传送不可用（UnityEngine.Screen 未绑定），请改用坐标或采集传送");
-    const auto screen_width=Value<int>(Invoke(b.screen_width)),screen_height=Value<int>(Invoke(b.screen_height));
-    if(screen_width<=0||screen_height<=0)Fail("Unity screen size is unavailable");
+    // Unity 的 Screen 可能拿不到：退化成用窗口客户区尺寸，保证大地图光标传送仍然可用。
+    int screen_width=0,screen_height=0;
+    if(b.screen_width&&b.screen_height){
+        try{screen_width=Value<int>(Invoke(b.screen_width));screen_height=Value<int>(Invoke(b.screen_height));}catch(const std::exception&){}
+    }
+    if(screen_width<=0||screen_height<=0){screen_width=width;screen_height=height;}
     return {static_cast<float>(cursor.x)*screen_width/width,static_cast<float>(height-cursor.y)*screen_height/height};
 }
+// RectTransformUtility 在初始化时可能还解析不到（时序问题），调用时再试一次。
+bool EnsureScreenLocal() {
+    if(b.screen_local)return true;
+    try {
+        auto* util=Class("UnityEngine","RectTransformUtility");
+        b.screen_local=Method(util,"ScreenPointToLocalPointInRectangle",
+            {"UnityEngine.RectTransform","UnityEngine.Vector2","UnityEngine.Camera","UnityEngine.Vector2&"},
+            "System.Boolean",true);
+    } catch(const std::exception&) { b.screen_local=nullptr; }
+    return b.screen_local!=nullptr;
+}
+
 void MapAction() {
     if(!map_enabled)Fail("Enable map teleport first");
     auto name=Hold(api->string_new("pageBigMap")); // Game page identifier, not UI copy.
@@ -251,7 +266,7 @@ void MapAction() {
     Root camera;
     try {if(auto* value=Invoke(b.camera))camera=Hold(value);}
     catch(const std::exception&) { /* Overlay maps accept a null camera, as in 0x70370. */ }
-    if(!b.screen_local)Fail("地图光标传送不可用（RectTransformUtility 未绑定），请改用坐标或采集传送");
+    if(!EnsureScreenLocal())Fail("地图光标传送不可用（RectTransformUtility 未绑定），请改用坐标或采集传送");
     Vec2 cursor=CursorPoint(),local{};
     if(!Value<bool>(Invoke(b.screen_local,nullptr,{rect->Get(),&cursor,camera?camera->Get():nullptr,&local})))Fail("Cannot project cursor onto map");
     Vec3 destination{};bool projected=false;

@@ -501,18 +501,6 @@ struct RenderBridge::State {
         if (close_pressed && menu.load(std::memory_order_acquire)) SetMenu(false);
         else if (pressed) ToggleMenu();
         else if (close_pressed) menu_input::RequestRestore();
-        // 除了绑定的菜单键，Insert 也始终可切换（物理采样）：避免热键被改成 PageUp 后
-        // 用户按 Insert 打不开/关不掉菜单，看起来像“游戏无法操控”。
-        {
-            static bool insert_down{};
-            const bool insert_now = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
-            if (insert_now && !insert_down && !hotkeys::Capturing()) {
-                if (!pressed && !close_pressed) ToggleMenu();
-                insert_down = insert_now;
-                return;
-            }
-            insert_down = insert_now;
-        }
     }
 
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM key, LPARAM flags) noexcept {
@@ -613,6 +601,12 @@ struct RenderBridge::State {
                     if (mouse && !self->ForwardMouse(message, key, visible)) return message == WM_XBUTTONDOWN || message == WM_XBUTTONDBLCLK ? TRUE : 0;
                     if (keyboard) {
                         const auto event = hotkeys::DecodeKeyEvent(message, key, flags);
+                        // 小键盘/Insert 等按键继续交给上一个 WndProc（Carbird 等覆盖层的热键），
+                        // 避免 Kibo 吞掉消息后别的覆盖层收不到。Kibo 自己的热键走 Raw Input，不受影响。
+                        if ((event.vk >= VK_NUMPAD0 && event.vk <= VK_DIVIDE) || event.vk == VK_INSERT) {
+                            return original ? CallWindowProcW(original, hwnd, message, key, flags)
+                                            : DefWindowProcW(hwnd, message, key, flags);
+                        }
                         if (!self->ForwardKey(event, flags, visible)) return 0;
                     }
                 }

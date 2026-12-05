@@ -4,7 +4,7 @@
     {
       "id": "world.unlockWardrobe",
       "group": "外观",
-      "label": "本地衣装",
+      "label": "主角衣装/皮肤解锁",
       "kind": "toggle",
       "default": false,
       "min": 0,

@@ -1,4 +1,5 @@
 #include "kibo/features/world.hpp"
+#include "kibo/features/appearance_unlock_policy.hpp"
 #include "kibo/il2cpp.hpp"
 #include "kibo/lua_bridge.hpp"
 #include "kibo/native_hooks.hpp"
@@ -506,6 +507,7 @@ PetPopulateFunction original_pet_normal{}, original_pet_trial{};
 bool skill_requires_info{};
 std::atomic<unsigned> skin_callbacks{};
 std::atomic<bool> hero_enabled{}, pet_enabled{};
+bool wardrobe_unlock_requested{};
 struct CallbackLease {
     CallbackLease() { skin_callbacks.fetch_add(1, std::memory_order_acq_rel); }
     ~CallbackLease() { skin_callbacks.fetch_sub(1, std::memory_order_acq_rel); }
@@ -2500,7 +2502,21 @@ bool Set(std::string_view key, double value, std::string& error) {
     }
     if (world_wardrobe::Owns(key)) {
         if (value != 0 && !EnsureSendHook(error)) return false;
-        return world_wardrobe::Set(key, value, error);
+        if (key != "unlockWardrobe") return world_wardrobe::Set(key, value, error);
+        const bool requested = value != 0;
+        const bool hero_skins_enabled = hero_enabled.load(std::memory_order_acquire);
+        if (!requested && hero_skins_enabled) {
+            wardrobe_unlock_requested = false;
+            return true;
+        }
+        const bool previous = wardrobe_unlock_requested;
+        wardrobe_unlock_requested = requested;
+        const bool unlock_player = appearance::ShouldUnlockPlayerWardrobe(hero_skins_enabled, wardrobe_unlock_requested);
+        if (!world_wardrobe::Set(key, unlock_player ? 1.0 : 0.0, error)) {
+            wardrobe_unlock_requested = previous;
+            return false;
+        }
+        return true;
     }
     const bool restoring = value == 0 && (key == "unlockHeroSkins" || key == "unlockPetSkins" || key == "unlockAllHeroes");
     if (!restoring && !Available(key)) { error = Reason(key);  return false; }
@@ -2550,10 +2566,18 @@ bool Set(std::string_view key, double value, std::string& error) {
             if (pet) { pet_enabled.store(false); RestoreChanges(true); if (!RestorePetSet(error)) return false; }
             else { hero_enabled.store(false); RestoreChanges(false); }
         }
-        if (pet) pet_enabled.store(enabled, std::memory_order_release);
-        else hero_enabled.store(enabled, std::memory_order_release);
         skin_error.clear();
-        
+        if (pet) {
+            pet_enabled.store(enabled, std::memory_order_release);
+        } else {
+            hero_enabled.store(enabled, std::memory_order_release);
+            const bool unlock_player = appearance::ShouldUnlockPlayerWardrobe(enabled, wardrobe_unlock_requested);
+            std::string wardrobe_error;
+            if (!world_wardrobe::Set("unlockWardrobe", unlock_player ? 1.0 : 0.0, wardrobe_error)) {
+                skin_error = "Player wardrobe: " + wardrobe_error;
+                if (!enabled) { error = skin_error; return false; }
+            }
+        }
         return true;
     }
     bool* target{};
@@ -2719,6 +2743,7 @@ bool Stop(std::string& error) {
     original_pet_normal = original_pet_trial = nullptr;
     original_using = nullptr; original_sync = nullptr; original_skill_two = nullptr;
     original_priority = nullptr; original_slot = nullptr; original_no_slot = nullptr; original_mapping = nullptr; original_skinned = nullptr;
+    wardrobe_unlock_requested = false;
     initialized = false;
     api = nullptr; lua = nullptr;
     // Requests already accepted by the game are not local state and cannot be undone.
